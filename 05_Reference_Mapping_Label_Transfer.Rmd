@@ -55,7 +55,7 @@ unintegrated_sample_paths <- c(
 # 2. Metadata Column & Reduction Settings
 # ==============================================================================
 # Single cell-type annotation column in the public reference object:
-ref_celltype_col <- "celltype_column_in_ref"
+ref_celltype_col <- "cell_subtype"
 
 # Reduction names in the reference object (auto-checked in Chunk 3):
 ref_pca_reduction  <- "pca"
