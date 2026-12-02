@@ -418,22 +418,125 @@ if (requireNamespace("simATAC", quietly = TRUE) && sum(cell_info_kept$cell_type 
 
 ---
 
-## 7. Integrate `AtaCNV` Outputs Back into `multiome_obj` & Plot on UMAP
+## 7. Identify Mutated Tumoral Cells (`"tumor_cell"`), Clonal Subtypes & Plot on UMAP
 
-We store the `AtaCNV` results in `multiome_obj`:
-- `multiome_obj$AtaCNV_cluster_score` (output of `AtaCNV::CNV_score()`),
-- `multiome_obj$AtaCNV_cell_burden` (single-cell CNV burden from `CNV_re$copy_ratio`),
-- `multiome_obj$AtaCNV_chr7_ratio` (mean segmented copy ratio on `chr7` encompassing *BRAF*), and
-- `multiome_obj[["AtaCNV"]]` (Seurat assay containing `t(CNV_re$copy_ratio)`).
+### Optional Quick-Reload Chunk (Run Standalone Without Re-Running Chunks 1–6)
 
-```{r attach_to_seurat_and_plot, fig.width=15, fig.height=10}
-# Attach cluster CNV score and single-cell CNV burden to multiome_obj@meta.data
+If you already ran `AtaCNV` earlier and only want to re-run **Chunk 7** (`attach_to_seurat_and_plot`) in a fresh R session, run this chunk first to reload `multiome_obj`, `cell_info.rds`, and `CNV_re.rds` from disk (`eval=FALSE` during full knit):
+
+```{r reload_saved_atacnv_for_chunk7, eval=FALSE}
+library(Seurat)
+library(Signac)
+library(AtaCNV)
+library(ggplot2)
+library(patchwork)
+
+# Configure sample ID and paths
+sample_id   <- "GG001AC"  # Change if running on another sample (e.g., "GG001TB", "GG001IF", "GG001AMY")
+output_dir  <- paste0("./outputs/test_", sample_id)
+cna_out_dir <- paste0(file.path(output_dir, "AtaCNV"), "/")
+preferred_celltype_col <- "ScType"
+
+# Load saved Multiome Seurat object, cell_info.rds, and CNV_re.rds
+atacnv_rds   <- file.path(output_dir, paste0(sample_id, "_multiome_merged_with_AtaCNV.rds"))
+chromvar_rds <- file.path(output_dir, paste0(sample_id, "_multiome_merged_with_chromvar.rds"))
+base_rds     <- file.path(output_dir, paste0(sample_id, "_multiome_merged.rds"))
+
+input_rds <- if (file.exists(atacnv_rds)) {
+  atacnv_rds
+} else if (file.exists(chromvar_rds)) {
+  chromvar_rds
+} else {
+  base_rds
+}
+
+cat("Loading Seurat object from:", input_rds, "\n")
+multiome_obj <- readRDS(input_rds)
+
+cat("Loading saved cell_info.rds and CNV_re.rds from:", cna_out_dir, "\n")
+cell_info <- readRDS(paste0(cna_out_dir, "cell_info.rds"))
+CNV_re    <- readRDS(paste0(cna_out_dir, "CNV_re.rds"))
+
+# Reconstruct intermediate variables needed by Chunk 7
+candidate_cols <- unique(c(preferred_celltype_col, "ScType", "Azimuth_cellType", "seurat_clusters"))
+celltype_col   <- intersect(candidate_cols, colnames(multiome_obj@meta.data))[1]
+
+kept_cells     <- rownames(CNV_re$copy_ratio)
+cell_info_kept <- cell_info[kept_cells, , drop = FALSE]
+
+CNV <- CNV_re$copy_ratio
+cluster_cnv_scores <- AtaCNV::CNV_score(
+  copy_ratio = CNV_re$copy_ratio,
+  cluster    = cell_info_kept$cluster,
+  delXY      = TRUE
+)
+names(cluster_cnv_scores) <- kept_cells
+
+bins_seg        <- AtaCNV::str2bin(colnames(CNV_re$copy_ratio))
+autosomal_mask  <- !(bins_seg$chr %in% c("chrX", "chrY"))
+cell_cnv_burden <- rowMeans((CNV_re$copy_ratio[, autosomal_mask, drop = FALSE] - 1)^2, na.rm = TRUE)
+```
+
+Using the segmented copy ratio matrix (`CNV_re$copy_ratio`), we classify which cells are genuinely mutated **`"tumor_cell"`** vs. diploid **`"normal_cell"`** and resolve their clonal subtypes:
+1. **Empirical Healthy Reference Cutoff (`burden_cutoff`):** We compute the $95\text{th}$ percentile of single-cell CNV burden (`cell_cnv_burden`) across the healthy reference cells (`cell_info_kept$cell_type == "normal"`).
+2. **`multiome_obj$AtaCNV_tumor_label` (`"tumor_cell"` vs. `"normal_cell"`):** Any cell whose segmented CNV burden exceeds the healthy reference threshold (`cell_cnv_burden > burden_cutoff`) is labeled **`"tumor_cell"`**; cells within the healthy diploid baseline are labeled **`"normal_cell"`**.
+3. **`multiome_obj$AtaCNV_subclone` (Clonal Subtypes):** Among the `"tumor_cell"` population, we cluster their segmented copy ratio profiles (`hclust` on `log(CNV_re$copy_ratio + 0.01)` with Ward's linkage, matching `AtaCNV::plot_heatmap()`) into CNA clonal subtypes (`"tumor_clone_1"`, `"tumor_clone_2"`, etc.) and report which chromosomes are gained or lost in each clone.
+
+```{r attach_to_seurat_and_plot, fig.width=18, fig.height=11}
+# 1. Empirical 95th-percentile diploid cutoff from healthy reference cells
+normal_ref_mask <- cell_info_kept$cell_type == "normal"
+normal_burdens  <- cell_cnv_burden[normal_ref_mask]
+burden_cutoff   <- if (length(normal_burdens) >= 10) {
+  as.numeric(quantile(normal_burdens, probs = 0.95, na.rm = TRUE))
+} else {
+  as.numeric(quantile(cell_cnv_burden, probs = 0.75, na.rm = TRUE))
+}
+
+cat(sprintf("Empirical 95%% healthy reference CNV burden cutoff: %.5f\n", burden_cutoff))
+
+# 2. Label every cell as "tumor_cell" vs "normal_cell"
+is_mutated_tumor <- (cell_cnv_burden > burden_cutoff) & (!normal_ref_mask)
+tumor_label_vec  <- ifelse(is_mutated_tumor, "tumor_cell", "normal_cell")
+names(tumor_label_vec) <- kept_cells
+
+# 3. Identify clonal subtypes (subclones) within "tumor_cell" using Ward hierarchical clustering
+subclone_vec <- rep("normal_cell", length(kept_cells))
+names(subclone_vec) <- kept_cells
+
+tumor_barcodes <- kept_cells[is_mutated_tumor]
+if (length(tumor_barcodes) >= 10) {
+  n_subclones <- min(3, max(2, floor(length(tumor_barcodes) / 50)))
+  tumor_cr_mat <- log(CNV_re$copy_ratio[tumor_barcodes, autosomal_mask, drop = FALSE] + 0.01)
+  hc_tum <- hclust(dist(tumor_cr_mat), method = "ward.D2")
+  cl_ids <- cutree(hc_tum, k = n_subclones)
+  subclone_vec[tumor_barcodes] <- paste0("tumor_clone_", cl_ids)
+} else if (length(tumor_barcodes) > 0) {
+  subclone_vec[tumor_barcodes] <- "tumor_clone_1"
+}
+
+# Print summary of "tumor_cell" vs "normal_cell" across ScType / Azimuth cell types
+cat("\nBreakdown of AtaCNV 'tumor_cell' vs 'normal_cell' across", celltype_col, ":\n")
+print(table(
+  CellType    = cell_info_kept$cluster,
+  Tumor_Label = tumor_label_vec
+))
+
+# 4. Attach all AtaCNV labels and scores to multiome_obj@meta.data
+multiome_obj$AtaCNV_tumor_label   <- "normal_cell"
+multiome_obj$AtaCNV_subclone      <- "normal_cell"
 multiome_obj$AtaCNV_cluster_score <- NA_real_
 multiome_obj$AtaCNV_cell_burden   <- NA_real_
 multiome_obj$AtaCNV_chr7_ratio    <- NA_real_
 
+multiome_obj@meta.data[kept_cells, "AtaCNV_tumor_label"]   <- tumor_label_vec[kept_cells]
+multiome_obj@meta.data[kept_cells, "AtaCNV_subclone"]      <- subclone_vec[kept_cells]
 multiome_obj@meta.data[kept_cells, "AtaCNV_cluster_score"] <- cluster_cnv_scores[kept_cells]
 multiome_obj@meta.data[kept_cells, "AtaCNV_cell_burden"]   <- cell_cnv_burden[kept_cells]
+
+multiome_obj$AtaCNV_tumor_label <- factor(
+  multiome_obj$AtaCNV_tumor_label,
+  levels = c("normal_cell", "tumor_cell")
+)
 
 chr7_cols <- bins_seg$chr == "chr7"
 if (any(chr7_cols)) {
@@ -444,42 +547,61 @@ if (any(chr7_cols)) {
 }
 
 # Attach segmented copy ratios as a Seurat Assay ("AtaCNV")
-if (identical( kept_cells, colnames(multiome_obj) )) {
+if (identical(kept_cells, colnames(multiome_obj))) {
   multiome_obj[["AtaCNV"]] <- Seurat::CreateAssayObject(data = t(CNV_re$copy_ratio))
 }
 
-# Plot on Joint WNN UMAP (or RNA UMAP)
+# 5. Plot "tumor_cell" classification, clonal subtypes, and CNV scores on UMAP
 umap_red <- if ("wnn.umap" %in% names(multiome_obj@reductions)) "wnn.umap" else "umap"
 
 p1 <- DimPlot(multiome_obj, reduction = umap_red, group.by = celltype_col, label = TRUE, repel = TRUE) +
   ggtitle(paste0(sample_id, " - ", celltype_col))
 
-p2 <- FeaturePlot(multiome_obj, reduction = umap_red, features = "AtaCNV_cluster_score",
+p2 <- DimPlot(
+  multiome_obj,
+  reduction = umap_red,
+  group.by  = "AtaCNV_tumor_label",
+  cols      = c("normal_cell" = "grey80", "tumor_cell" = "#E41A1C"),
+  order     = "tumor_cell"
+) +
+  ggtitle("AtaCNV Classification (tumor_cell vs normal_cell)")
+
+p3 <- DimPlot(
+  multiome_obj,
+  reduction = umap_red,
+  group.by  = "AtaCNV_subclone",
+  label     = TRUE,
+  repel     = TRUE
+) +
+  ggtitle("AtaCNV Clonal Subtypes (AtaCNV_subclone)")
+
+p4 <- FeaturePlot(multiome_obj, reduction = umap_red, features = "AtaCNV_cluster_score",
                   cols = c("grey90", "orange", "firebrick")) +
   ggtitle("AtaCNV::CNV_score (Cluster Burden)")
 
-p3 <- FeaturePlot(multiome_obj, reduction = umap_red, features = "AtaCNV_cell_burden",
+p5 <- FeaturePlot(multiome_obj, reduction = umap_red, features = "AtaCNV_cell_burden",
                   cols = c("grey90", "orange", "firebrick")) +
   ggtitle("Single-Cell CNV Burden (CNV_re$copy_ratio)")
 
-p4 <- FeaturePlot(multiome_obj, reduction = umap_red, features = "AtaCNV_chr7_ratio",
+p6 <- FeaturePlot(multiome_obj, reduction = umap_red, features = "AtaCNV_chr7_ratio",
                   cols = c("#2166AC", "grey90", "#B2182B")) +
   ggtitle("Segmented chr7 Copy Ratio (BRAF Locus)")
 
-combined_umap <- (p1 | p2) / (p3 | p4)
+combined_umap <- (p1 | p2 | p3) / (p4 | p5 | p6)
 print(combined_umap)
 
 ggsave(
   filename = paste0(cna_out_dir, sample_id, "_AtaCNV_UMAP_summary.pdf"),
   plot     = combined_umap,
-  width    = 15,
-  height   = 10
+  width    = 18,
+  height   = 11
 )
 
-# Save updated Seurat object
+# Save updated Seurat object (now containing $AtaCNV_tumor_label and $AtaCNV_subclone)
 out_seurat_rds <- file.path(output_dir, paste0(sample_id, "_multiome_merged_with_AtaCNV.rds"))
 saveRDS(multiome_obj, file = out_seurat_rds)
-cat("Saved updated Multiome object with AtaCNV results to:", out_seurat_rds, "\n")
+cat("Saved updated Multiome object with 'AtaCNV_tumor_label' ('tumor_cell' vs 'normal_cell') to:\n  ",
+    out_seurat_rds, "\n")
 ```
 
 ---
