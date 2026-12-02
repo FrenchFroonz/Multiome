@@ -99,8 +99,11 @@ suppressPackageStartupMessages({
   library(scales)
 })
 
-# Increase future global size limit for large SCT reference / multi-sample Seurat objects
-options(future.globals.maxSize = 16 * 1024^3)
+# Prevent future from failing on large Seurat SCT closure environments (or duplicating them across workers)
+if (requireNamespace("future", quietly = TRUE)) {
+  future::plan("sequential")
+}
+options(future.globals.maxSize = Inf)
 ```
 
 ---
