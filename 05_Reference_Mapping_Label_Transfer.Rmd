@@ -179,9 +179,14 @@ ref_palette <- scales::hue_pal()(length(ref_types))
 names(ref_palette) <- ref_types
 ref_palette_filtered <- c(ref_palette, "Low_Confidence" = "grey75")
 
-# Extract reference UMAP coordinates for optional background underlay on projected plots
+# Extract reference UMAP coordinates for light-grey background underlay on projected plots
+# (Subsample background to max 25,000 points for fast, low-memory PDF rendering)
 ref_umap_df <- as.data.frame(Embeddings(reference, reduction = ref_umap_reduction))
 colnames(ref_umap_df)[1:2] <- c("UMAP_1", "UMAP_2")
+if (nrow(ref_umap_df) > 25000) {
+  set.seed(42)
+  ref_umap_df <- ref_umap_df[sample(seq_len(nrow(ref_umap_df)), 25000), , drop = FALSE]
+}
 
 # Plot reference UMAP
 p_ref_umap <- DimPlot(
@@ -347,7 +352,27 @@ for (samp in names(unintegrated_sample_paths)) {
               sum(query$predicted.celltype.score < low_conf_cutoff, na.rm = TRUE),
               ncol(query)))
   
+  # 5b. Immediately collect transferred labels & ref.umap coordinates (before plotting/saving)
+  q_ref_df <- as.data.frame(Embeddings(query, reduction = "ref.umap"))
+  colnames(q_ref_df)[1:2] <- c("UMAP_1", "UMAP_2")
+  q_ref_df$predicted.celltype <- query$predicted.celltype
+  
+  transferred_metadata_list[[samp]] <- data.frame(
+    cell_id                     = colnames(query),
+    source_sample_mapped        = samp,
+    unintegrated_cluster        = as.character(query$de_novo_cluster),
+    predicted.celltype          = query$predicted.celltype,
+    predicted.celltype.score    = as.numeric(query$predicted.celltype.score),
+    predicted.celltype.filtered = query$predicted.celltype.filtered,
+    low_confidence_flag         = query$low_confidence_flag,
+    refUMAP_1                   = q_ref_df$UMAP_1,
+    refUMAP_2                   = q_ref_df$UMAP_2,
+    stringsAsFactors            = FALSE
+  )
+  
   # 6. Plot Side-by-Side UMAPs: Native De Novo UMAP + Projected ref.umap + Filtered UMAP
+  # Note: Avoid patchwork guides = "collect" recursion on large subtype palettes (prevents C stack overflow)
+  cat("  Plotting and saving UMAPs for", samp, "...\n")
   p_native <- DimPlot(
     query,
     reduction = native_umap,
@@ -355,14 +380,11 @@ for (samp in names(unintegrated_sample_paths)) {
     cols      = ref_palette,
     label     = TRUE,
     repel     = TRUE,
-    pt.size   = 0.4
+    pt.size   = 0.4,
+    raster    = (ncol(query) > 30000)
   ) +
+    NoLegend() +
     ggtitle(paste0(samp, " - Native UMAP (", native_umap, ")\nTransferred Labels"))
-  
-  # Projected ref.umap with light-grey reference manifold in background
-  q_ref_df <- as.data.frame(Embeddings(query, reduction = "ref.umap"))
-  colnames(q_ref_df)[1:2] <- c("UMAP_1", "UMAP_2")
-  q_ref_df$predicted.celltype <- query$predicted.celltype
   
   p_ref_proj <- ggplot() +
     geom_point(data = ref_umap_df, aes(x = UMAP_1, y = UMAP_2),
@@ -376,7 +398,7 @@ for (samp in names(unintegrated_sample_paths)) {
       y     = "refUMAP_2"
     ) +
     theme_classic(base_size = 11) +
-    guides(color = guide_legend(override.aes = list(size = 3, alpha = 1)))
+    theme(legend.position = "none")
   
   p_filtered <- DimPlot(
     query,
@@ -385,25 +407,36 @@ for (samp in names(unintegrated_sample_paths)) {
     cols      = ref_palette_filtered,
     label     = TRUE,
     repel     = TRUE,
-    pt.size   = 0.4
+    pt.size   = 0.4,
+    raster    = (ncol(query) > 30000)
   ) +
     ggtitle(paste0(samp, " - Native UMAP (Score < ", low_conf_cutoff, " = Low_Confidence)"))
   
   p_samp_combined <- (p_native | p_ref_proj | p_filtered) +
-    plot_layout(guides = "collect") +
     plot_annotation(
       title = paste0("Sample ", samp, " - Seurat SCT Reference Mapping (n = ", ncol(query), " cells)"),
       theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 14))
     )
   
-  print(p_samp_combined)
-  
-  ggsave(
-    filename = file.path(output_dir, paste0(samp, "_unintegrated_mapped_UMAPs.pdf")),
-    plot     = p_samp_combined,
-    width    = 20,
-    height   = 7
-  )
+  tryCatch({
+    print(p_samp_combined)
+    ggsave(
+      filename = file.path(output_dir, paste0(samp, "_unintegrated_mapped_UMAPs.pdf")),
+      plot     = p_samp_combined,
+      width    = 22,
+      height   = 7
+    )
+  }, error = function(e) {
+    message("  Warning: Combined UMAP plotting/saving issue for ", samp, " (", e$message,
+            "); saving PNG fallback...")
+    ggsave(
+      filename = file.path(output_dir, paste0(samp, "_unintegrated_mapped_UMAPs.png")),
+      plot     = p_samp_combined,
+      width    = 22,
+      height   = 7,
+      dpi      = 200
+    )
+  })
   
   # 7. Prepare per-sample low-confidence UMAP audit panel (stored for Section 6)
   p_aud_cl <- DimPlot(
@@ -435,26 +468,29 @@ for (samp in names(unintegrated_sample_paths)) {
   
   audit_plot_list[[samp]] <- (p_aud_cl | p_aud_sc | p_aud_lc)
   
-  # 8. Collect transferred labels & ref.umap coordinates for exact-ID merge into integrated object
-  transferred_metadata_list[[samp]] <- data.frame(
-    cell_id                     = colnames(query),
-    source_sample_mapped        = samp,
-    unintegrated_cluster        = as.character(query$de_novo_cluster),
-    predicted.celltype          = query$predicted.celltype,
-    predicted.celltype.score    = as.numeric(query$predicted.celltype.score),
-    predicted.celltype.filtered = query$predicted.celltype.filtered,
-    low_confidence_flag         = query$low_confidence_flag,
-    refUMAP_1                   = q_ref_df$UMAP_1,
-    refUMAP_2                   = q_ref_df$UMAP_2,
-    stringsAsFactors            = FALSE
-  )
-  
-  # Optionally save mapped unintegrated sample RDS
+  # 8. Optionally save mapped unintegrated sample RDS
+  # Clear Seurat @commands/@tools before saveRDS to avoid deep recursion C-stack overflow
   if (isTRUE(save_mapped_queries)) {
-    saveRDS(query, file = file.path(output_dir, paste0(samp, "_mapped_to_reference.rds")))
+    cat("  Saving mapped RDS for", samp, "...\n")
+    rds_out <- file.path(output_dir, paste0(samp, "_mapped_to_reference.rds"))
+    tryCatch({
+      query@commands <- list()
+      query@tools    <- list()
+      saveRDS(query, file = rds_out)
+    }, error = function(e) {
+      message("  Warning: saveRDS failed for ", samp, " (", e$message,
+              "); saving DietSeurat version without SCT models...")
+      q_diet <- DietSeurat(
+        query,
+        assays    = intersect(c("RNA", "SCT", "prediction.score.celltype"), names(query@assays)),
+        dimreducs = names(query@reductions)
+      )
+      q_diet@commands <- list()
+      saveRDS(q_diet, file = rds_out)
+    })
   }
   
-  rm(query, anchors, q_ref_df)
+  rm(query, anchors, q_ref_df, p_native, p_ref_proj, p_filtered, p_samp_combined)
   gc(verbose = FALSE)
 }
 
@@ -634,7 +670,14 @@ ggsave(
 )
 
 out_int_rds <- file.path(output_dir, "integrated_ganglioglioma_with_transferred_labels.rds")
-saveRDS(integrated_obj, file = out_int_rds)
+tryCatch({
+  saveRDS(integrated_obj, file = out_int_rds)
+}, error = function(e) {
+  message("Warning: saveRDS failed (", e$message, "); clearing @commands/@tools and retrying...")
+  integrated_obj@commands <- list()
+  integrated_obj@tools    <- list()
+  saveRDS(integrated_obj, file = out_int_rds)
+})
 cat("Saved updated RPCA-integrated Seurat object to:\n  ", out_int_rds, "\n")
 ```
 
