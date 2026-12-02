@@ -39,15 +39,17 @@ Replace the `/PATH/TO/...` placeholders and `ref_celltype_col` with your actual 
 # ==============================================================================
 # 1. Input Seurat Object Paths (Fill in your server paths below)
 # ==============================================================================
-reference_rds_path  <- "/PATH/TO/public_reference_SCT.rds"
-integrated_rds_path <- "/PATH/TO/integrated_ganglioglioma_rpca_SCT.rds"
+reference_rds_path  <- "/data-pure/workspace/fdervis/Ganglioglioma/Regal_Reference/Supplementary information 2 SnRNA-seq Seurat object.rds"
+integrated_rds_path <- "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data/int_dynf_sct_rpca.Rds"
 
 unintegrated_sample_paths <- c(
-  GG001AC  = "/PATH/TO/GG001AC_unintegrated.rds",
-  GG001IF  = "/PATH/TO/GG001IF_unintegrated.rds",
-  GG001AMY = "/PATH/TO/GG001AMY_unintegrated.rds",
-  GG001TB  = "/PATH/TO/GG001TB_unintegrated.rds"
+  GG001AC  = "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data/filtered_GG001AC_SCT.rds",
+  GG001IF  = "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data/filtered_GG001IF_SCT.rds",
+  GG001AMY = "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data/filtered_GG001AMY_SCT.rds",
+  GG001TB  = "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data/filtered_GG001TB_SCT.rds"
 )
+
+
 
 # ==============================================================================
 # 2. Metadata Column & Reduction Settings
