@@ -4,7 +4,18 @@ All notable changes, architectural updates, and code modifications for this repo
 
 ---
 
-## [Current - 2026-11-16]
+## [Current - 2026-12-02]
+### Added
+- **`05_Reference_Mapping_Label_Transfer.Rmd`**: Standalone R Markdown notebook implementing Seurat `SCTransform` reference mapping (`FindTransferAnchors` + `MapQuery`) iteratively across all 4 unintegrated Ganglioglioma samples (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`) against an annotated `SCTransform`-normalized public reference:
+  - Validates the reference `"SCT"` assay, PCA, and `uwot` UMAP model (`return.model = TRUE`, recomputing only if missing).
+  - Iteratively maps each unintegrated sample (skipping `SCTransform()` if `"SCT"` is already present) and plots side-by-side native de novo UMAP, projected `ref.umap` (with reference background), and confidence-filtered UMAP (`predicted.celltype.score < 0.50` flagged as `"Low_Confidence"`).
+  - Transfers `predicted.celltype`, `predicted.celltype.score`, `predicted.celltype.filtered`, `low_confidence_flag`, `unintegrated_cluster`, and `ref.umap` embeddings onto the RPCA-integrated Ganglioglioma Seurat object via exact cell-ID matching and exports integrated UMAPs (combined & split by sample).
+  - Audits low-confidence cells (`predicted.celltype.score`) across every sample's unintegrated de novo clusters (violins/boxplots, per-cluster `% Low-Confidence` barplots, spatial audit UMAPs, and CSV table).
+- **Updated `04_ATAC_CNA_Inference.Rmd`**: Added standalone reload chunk (`reload_saved_atacnv_for_chunk7`) and 6-panel UMAP summary including empirical `"tumor_cell"` vs. `"normal_cell"` classification (`AtaCNV_tumor_label`) and Ward clonal subtypes (`AtaCNV_subclone`).
+
+---
+
+## [2026-11-16]
 ### Added
 - **`04_ATAC_CNA_Inference.Rmd`**: Standalone R Markdown notebook that imports the processed Multiome Seurat `.rds` object and runs single-cell somatic Copy Number Variation/Alteration inference directly using the **`AtaCNV`** R package (`XiDsLab/AtaCNV`) following its official `README.md` and `tutorial.R`:
   - Builds `cell_info` (`cluster`, `cell_type` = `"normal"` vs. `"tumor"`) and the 3,102-bin `hg38` cell-by-bin `count` matrix (`bin_info_hg38` / `AtaCNV::bin2str()`).

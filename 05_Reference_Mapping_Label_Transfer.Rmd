@@ -1,0 +1,780 @@
+---
+title: "Seurat Reference Mapping & Label Transfer (SCT) Across Unintegrated & RPCA-Integrated Ganglioglioma Samples"
+author: "Ganglioglioma Multiome Pipeline"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = TRUE,
+  fig.width = 16,
+  fig.height = 9
+)
+```
+
+## Overview: Iterative Reference Mapping (`SCTransform`) & Low-Confidence Audit
+
+This notebook performs **Seurat reference mapping and label transfer** (`FindTransferAnchors` + `MapQuery`) using an annotated public **`SCTransform`-normalized reference dataset** across all four Ganglioglioma samples (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`):
+
+1. **Reference Validation:** Loads the public `SCTransform`-normalized reference Seurat object, verifies the reference annotation column and PCA reduction, and automatically checks whether the reference UMAP contains a stored `uwot` model (`return.model = TRUE`, recomputing the UMAP model only if missing).
+2. **Iterative Per-Sample Mapping (Unintegrated Samples):** Loops over each of the 4 unintegrated Ganglioglioma `.rds` objects, verifies the `"SCT"` assay (running `SCTransform()` only if missing), runs `FindTransferAnchors(normalization.method = "SCT")` + `MapQuery()`, and plots **side-by-side UMAPs** (native de novo UMAP + projected `ref.umap` + confidence-filtered UMAP).
+3. **Transfer Labels to the RPCA-Integrated Object:** Transfers `predicted.celltype`, `predicted.celltype.score`, `predicted.celltype.filtered`, and de novo cluster IDs from the 4 unintegrated samples into the RPCA-integrated Seurat object using **exact cell-ID (barcode) matching**, and plots the integrated UMAP colored and split by sample.
+4. **Low-Confidence Cell Audit Across Unintegrated De Novo Clusters:** Audits `predicted.celltype.score` across every sample's de novo unintegrated clusters via violin/boxplots, UMAP feature plots, stacked confidence barplots, and a cluster-level summary table flagging low-confidence clusters (`predicted.celltype.score < low_conf_cutoff`).
+
+---
+
+## 1. Configure Input Paths & Mapping Parameters
+
+Replace the `/PATH/TO/...` placeholders and `ref_celltype_col` with your actual server paths and metadata column names before running.
+
+```{r config}
+# ==============================================================================
+# 1. Input Seurat Object Paths (Fill in your server paths below)
+# ==============================================================================
+reference_rds_path  <- "/PATH/TO/public_reference_SCT.rds"
+integrated_rds_path <- "/PATH/TO/integrated_ganglioglioma_rpca_SCT.rds"
+
+unintegrated_sample_paths <- c(
+  GG001AC  = "/PATH/TO/GG001AC_unintegrated.rds",
+  GG001IF  = "/PATH/TO/GG001IF_unintegrated.rds",
+  GG001AMY = "/PATH/TO/GG001AMY_unintegrated.rds",
+  GG001TB  = "/PATH/TO/GG001TB_unintegrated.rds"
+)
+
+# ==============================================================================
+# 2. Metadata Column & Reduction Settings
+# ==============================================================================
+# Single cell-type annotation column in the public reference object:
+ref_celltype_col <- "celltype_column_in_ref"
+
+# Reduction names in the reference object (auto-checked in Chunk 3):
+ref_pca_reduction  <- "pca"
+ref_umap_reduction <- "umap"
+
+# De novo cluster column in each unintegrated query sample (fallback: active Idents):
+query_cluster_col <- "seurat_clusters"
+
+# Preferred UMAP reduction name in each unintegrated sample & in the integrated object
+# (script will auto-fallback to the first available UMAP reduction if named differently):
+query_umap_reduction      <- "umap"
+integrated_umap_reduction <- "umap.rpca"
+
+# ==============================================================================
+# 3. Mapping, Filtering & Output Settings
+# ==============================================================================
+dims_use             <- 1:30
+low_conf_cutoff      <- 0.50   # Flag cells with predicted.celltype.score < 0.50 as "Low_Confidence"
+save_mapped_queries  <- TRUE   # Save updated per-sample mapped RDS files
+output_dir           <- "./outputs/05_Reference_Mapping"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+cat("Reference RDS:      ", reference_rds_path, "\n")
+cat("Integrated RDS:     ", integrated_rds_path, "\n")
+cat("Unintegrated samples:", paste(names(unintegrated_sample_paths), collapse = ", "), "\n")
+cat("Ref annotation col: ", ref_celltype_col, "\n")
+cat("Low-conf cutoff:    ", low_conf_cutoff, "\n")
+cat("Output directory:   ", output_dir, "\n")
+```
+
+---
+
+## 2. Load Required Libraries
+
+```{r load_libraries}
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(ggplot2)
+  library(patchwork)
+  library(dplyr)
+  library(tidyr)
+  library(viridis)
+  library(scales)
+})
+
+# Increase future global size limit for large SCT reference / multi-sample Seurat objects
+options(future.globals.maxSize = 16 * 1024^3)
+```
+
+---
+
+## 3. Load & Validate the Public Reference Object (`SCT`, `PCA`, & `UMAP` Model)
+
+For `MapQuery(..., reduction.model = ref_umap_reduction)` to project query cells into the reference UMAP space (`ref.umap`), the reference UMAP must have been generated with `RunUMAP(..., return.model = TRUE)`. This chunk verifies:
+1. `ref_celltype_col` exists in `reference@meta.data`,
+2. `"SCT"` is set as the default assay (and `ref_pca_reduction` exists), and
+3. `Misc(reference[[ref_umap_reduction]], slot = "model")` is present — if missing, it automatically runs `RunUMAP(..., return.model = TRUE)` on `ref_pca_reduction` so `MapQuery()` succeeds cleanly.
+
+```{r load_and_validate_reference, fig.width=10, fig.height=7}
+if (!file.exists(reference_rds_path)) {
+  stop("Reference Seurat RDS not found at: ", reference_rds_path,
+       "\nPlease update 'reference_rds_path' in Chunk 1.")
+}
+
+cat("Loading public reference Seurat object...\n")
+reference <- readRDS(reference_rds_path)
+cat("Loaded reference with", ncol(reference), "cells and assays:",
+    paste(names(reference@assays), collapse = ", "), "\n")
+cat("Available reductions in reference:", paste(names(reference@reductions), collapse = ", "), "\n")
+
+# 1. Verify annotation column
+if (!ref_celltype_col %in% colnames(reference@meta.data)) {
+  stop("Column '", ref_celltype_col, "' not found in reference@meta.data.\n",
+       "Available metadata columns:\n  ", paste(colnames(reference@meta.data), collapse = ", "))
+}
+reference@meta.data[[ref_celltype_col]] <- as.character(reference@meta.data[[ref_celltype_col]])
+cat("Reference cell types (", length(unique(reference@meta.data[[ref_celltype_col]])), "):\n", sep = "")
+print(table(reference@meta.data[[ref_celltype_col]]))
+
+# 2. Ensure SCT assay is active
+if (!"SCT" %in% names(reference@assays)) {
+  stop("Reference object does not contain an 'SCT' assay. Available assays: ",
+       paste(names(reference@assays), collapse = ", "))
+}
+DefaultAssay(reference) <- "SCT"
+
+# 3. Verify PCA reduction
+if (!ref_pca_reduction %in% names(reference@reductions)) {
+  cat("PCA reduction '", ref_pca_reduction, "' not found in reference; computing RunPCA() on SCT...\n", sep = "")
+  reference <- RunPCA(reference, assay = "SCT", npcs = max(dims_use), verbose = FALSE)
+  ref_pca_reduction <- "pca"
+}
+
+# 4. Verify UMAP reduction and uwot model (return.model = TRUE)
+has_umap <- ref_umap_reduction %in% names(reference@reductions)
+has_umap_model <- has_umap && !is.null(Misc(reference[[ref_umap_reduction]], slot = "model"))
+
+if (!has_umap || !has_umap_model) {
+  cat("Reference UMAP '", ref_umap_reduction,
+      "' is missing or was not built with return.model = TRUE.\n",
+      "Computing RunUMAP(..., return.model = TRUE) on '", ref_pca_reduction, "'...\n", sep = "")
+  reference <- RunUMAP(
+    object         = reference,
+    reduction      = ref_pca_reduction,
+    dims           = dims_use,
+    reduction.name = ref_umap_reduction,
+    return.model   = TRUE,
+    verbose        = FALSE
+  )
+  cat("Reference UMAP model successfully built.\n")
+} else {
+  cat("Verified: Reference UMAP '", ref_umap_reduction, "' already contains a valid uwot model.\n", sep = "")
+}
+
+# Build a consistent color palette across all reference cell types (+ Low_Confidence in grey)
+ref_types <- sort(unique(reference@meta.data[[ref_celltype_col]]))
+ref_palette <- scales::hue_pal()(length(ref_types))
+names(ref_palette) <- ref_types
+ref_palette_filtered <- c(ref_palette, "Low_Confidence" = "grey75")
+
+# Extract reference UMAP coordinates for optional background underlay on projected plots
+ref_umap_df <- as.data.frame(Embeddings(reference, reduction = ref_umap_reduction))
+colnames(ref_umap_df)[1:2] <- c("UMAP_1", "UMAP_2")
+
+# Plot reference UMAP
+p_ref_umap <- DimPlot(
+  reference,
+  reduction = ref_umap_reduction,
+  group.by  = ref_celltype_col,
+  cols      = ref_palette,
+  label     = TRUE,
+  repel     = TRUE,
+  raster    = (ncol(reference) > 50000)
+) +
+  ggtitle(paste0("Public Reference Dataset (", ref_celltype_col, ", n = ", ncol(reference), " cells)"))
+
+print(p_ref_umap)
+ggsave(
+  filename = file.path(output_dir, "00_Reference_UMAP.pdf"),
+  plot     = p_ref_umap,
+  width    = 11,
+  height   = 8
+)
+```
+
+---
+
+## 4. Iterative Reference Mapping on Each Unintegrated Ganglioglioma Sample
+
+For each of the 4 unintegrated samples (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`), this chunk:
+1. Loads the sample Seurat object and verifies `"SCT"` (skipping `SCTransform()` if already present, running it only if missing).
+2. Runs `FindTransferAnchors(..., normalization.method = "SCT")` and `MapQuery(..., reduction.model = ref_umap_reduction)`.
+3. Flags cells with `predicted.celltype.score < low_conf_cutoff` as `"Low_Confidence"` in `predicted.celltype.filtered`.
+4. Plots **3 side-by-side UMAPs** per sample:
+   - **Panel A:** Native de novo UMAP colored by `predicted.celltype`
+   - **Panel B:** Projected `ref.umap` colored by `predicted.celltype` (overlaid on the reference manifold in light grey)
+   - **Panel C:** Native de novo UMAP colored by `predicted.celltype.filtered` (`Low_Confidence` in grey)
+5. Saves each sample's UMAP PDF, audit plots, and collects all transferred labels and de novo cluster metadata for transfer to the integrated object and the low-confidence audit.
+
+```{r iterative_mapping_unintegrated, fig.width=18, fig.height=6}
+# Containers to store results across all 4 samples without keeping all 4 Seurat objects in RAM
+transferred_metadata_list <- list()
+audit_plot_list           <- list()
+
+# Helper to find the native de novo UMAP reduction inside a query object
+resolve_umap_reduction <- function(obj, preferred = "umap") {
+  reds <- names(obj@reductions)
+  if (preferred %in% reds) return(preferred)
+  umap_candidates <- reds[grepl("umap", reds, ignore.case = TRUE) & reds != "ref.umap"]
+  if (length(umap_candidates) > 0) return(umap_candidates[1])
+  return(NULL)
+}
+
+for (samp in names(unintegrated_sample_paths)) {
+  samp_path <- unintegrated_sample_paths[[samp]]
+  cat("\n====================================================================\n")
+  cat("Mapping unintegrated sample:", samp, "\n")
+  cat("Path:", samp_path, "\n")
+  cat("====================================================================\n")
+  
+  if (!file.exists(samp_path)) {
+    stop("Unintegrated sample RDS not found for '", samp, "' at: ", samp_path)
+  }
+  
+  query <- readRDS(samp_path)
+  cat("Loaded", samp, "with", ncol(query), "cells and assays:",
+      paste(names(query@assays), collapse = ", "), "\n")
+  
+  # 1. Ensure SCT assay exists (skip SCTransform if already present, run only if missing)
+  if (!"SCT" %in% names(query@assays)) {
+    cat("  'SCT' assay not found in", samp, "-> running SCTransform()...\n")
+    DefaultAssay(query) <- if ("RNA" %in% names(query@assays)) "RNA" else DefaultAssay(query)
+    query <- tryCatch(
+      SCTransform(query, vst.flavor = "v2", verbose = FALSE),
+      error = function(e) {
+        message("  vst.flavor = 'v2' unavailable (", e$message, "); running default SCTransform()...")
+        SCTransform(query, verbose = FALSE)
+      }
+    )
+  } else {
+    cat("  'SCT' assay already present in", samp, "-> skipping SCTransform().\n")
+  }
+  DefaultAssay(query) <- "SCT"
+  
+  # 2. Verify native de novo UMAP exists (compute on SCT if missing)
+  native_umap <- resolve_umap_reduction(query, preferred = query_umap_reduction)
+  if (is.null(native_umap)) {
+    cat("  No native UMAP found in", samp, "-> computing PCA + UMAP on SCT...\n")
+    if (!"pca" %in% names(query@reductions)) {
+      query <- RunPCA(query, assay = "SCT", npcs = max(dims_use), verbose = FALSE)
+    }
+    query <- RunUMAP(query, reduction = "pca", dims = dims_use, verbose = FALSE)
+    native_umap <- "umap"
+  }
+  cat("  Using native de novo UMAP reduction:", native_umap, "\n")
+  
+  # Resolve de novo cluster vector for the low-confidence audit
+  if (query_cluster_col %in% colnames(query@meta.data)) {
+    de_novo_clusters <- as.character(query@meta.data[[query_cluster_col]])
+  } else {
+    de_novo_clusters <- as.character(Idents(query))
+  }
+  query$de_novo_cluster <- factor(de_novo_clusters)
+  
+  # 3. FindTransferAnchors (SCT -> SCT)
+  cat("  Running FindTransferAnchors (normalization.method = 'SCT', dims = 1:", max(dims_use), ")...\n", sep = "")
+  anchors <- tryCatch({
+    FindTransferAnchors(
+      reference            = reference,
+      query                = query,
+      reference.assay      = "SCT",
+      query.assay          = "SCT",
+      normalization.method = "SCT",
+      reference.reduction  = ref_pca_reduction,
+      dims                 = dims_use,
+      recompute.residuals  = TRUE,
+      verbose              = FALSE
+    )
+  }, error = function(e) {
+    message("  Note: recompute.residuals = TRUE failed (", e$message,
+            "); retrying with recompute.residuals = FALSE...")
+    FindTransferAnchors(
+      reference            = reference,
+      query                = query,
+      reference.assay      = "SCT",
+      query.assay          = "SCT",
+      normalization.method = "SCT",
+      reference.reduction  = ref_pca_reduction,
+      dims                 = dims_use,
+      recompute.residuals  = FALSE,
+      verbose              = FALSE
+    )
+  })
+  
+  # 4. MapQuery (Transfer labels + project into ref.umap)
+  cat("  Running MapQuery()...\n")
+  query <- MapQuery(
+    anchorset           = anchors,
+    reference           = reference,
+    query               = query,
+    refdata             = list(celltype = ref_celltype_col),
+    reference.reduction = ref_pca_reduction,
+    reduction.model     = ref_umap_reduction,
+    verbose             = FALSE
+  )
+  
+  # 5. Apply configurable low-confidence cutoff
+  query$predicted.celltype <- as.character(query$predicted.celltype)
+  query$low_confidence_flag <- ifelse(
+    query$predicted.celltype.score < low_conf_cutoff,
+    "Low_Confidence",
+    "High_Confidence"
+  )
+  query$predicted.celltype.filtered <- ifelse(
+    query$predicted.celltype.score < low_conf_cutoff,
+    "Low_Confidence",
+    query$predicted.celltype
+  )
+  
+  pct_low <- 100 * mean(query$predicted.celltype.score < low_conf_cutoff, na.rm = TRUE)
+  cat(sprintf("  Completed %s | Median score: %.3f | Low-confidence (< %.2f): %.1f%% (%d / %d cells)\n",
+              samp,
+              median(query$predicted.celltype.score, na.rm = TRUE),
+              low_conf_cutoff,
+              pct_low,
+              sum(query$predicted.celltype.score < low_conf_cutoff, na.rm = TRUE),
+              ncol(query)))
+  
+  # 6. Plot Side-by-Side UMAPs: Native De Novo UMAP + Projected ref.umap + Filtered UMAP
+  p_native <- DimPlot(
+    query,
+    reduction = native_umap,
+    group.by  = "predicted.celltype",
+    cols      = ref_palette,
+    label     = TRUE,
+    repel     = TRUE,
+    pt.size   = 0.4
+  ) +
+    ggtitle(paste0(samp, " - Native UMAP (", native_umap, ")\nTransferred Labels"))
+  
+  # Projected ref.umap with light-grey reference manifold in background
+  q_ref_df <- as.data.frame(Embeddings(query, reduction = "ref.umap"))
+  colnames(q_ref_df)[1:2] <- c("UMAP_1", "UMAP_2")
+  q_ref_df$predicted.celltype <- query$predicted.celltype
+  
+  p_ref_proj <- ggplot() +
+    geom_point(data = ref_umap_df, aes(x = UMAP_1, y = UMAP_2),
+               color = "grey88", size = 0.2, alpha = 0.5) +
+    geom_point(data = q_ref_df, aes(x = UMAP_1, y = UMAP_2, color = predicted.celltype),
+               size = 0.45, alpha = 0.85) +
+    scale_color_manual(values = ref_palette, name = "Predicted Cell Type") +
+    labs(
+      title = paste0(samp, " - Projected onto Reference UMAP (ref.umap)\n(Grey = Reference Background)"),
+      x     = "refUMAP_1",
+      y     = "refUMAP_2"
+    ) +
+    theme_classic(base_size = 11) +
+    guides(color = guide_legend(override.aes = list(size = 3, alpha = 1)))
+  
+  p_filtered <- DimPlot(
+    query,
+    reduction = native_umap,
+    group.by  = "predicted.celltype.filtered",
+    cols      = ref_palette_filtered,
+    label     = TRUE,
+    repel     = TRUE,
+    pt.size   = 0.4
+  ) +
+    ggtitle(paste0(samp, " - Native UMAP (Score < ", low_conf_cutoff, " = Low_Confidence)"))
+  
+  p_samp_combined <- (p_native | p_ref_proj | p_filtered) +
+    plot_layout(guides = "collect") +
+    plot_annotation(
+      title = paste0("Sample ", samp, " - Seurat SCT Reference Mapping (n = ", ncol(query), " cells)"),
+      theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 14))
+    )
+  
+  print(p_samp_combined)
+  
+  ggsave(
+    filename = file.path(output_dir, paste0(samp, "_unintegrated_mapped_UMAPs.pdf")),
+    plot     = p_samp_combined,
+    width    = 20,
+    height   = 7
+  )
+  
+  # 7. Prepare per-sample low-confidence UMAP audit panel (stored for Section 6)
+  p_aud_cl <- DimPlot(
+    query,
+    reduction = native_umap,
+    group.by  = "de_novo_cluster",
+    label     = TRUE,
+    repel     = TRUE,
+    pt.size   = 0.35
+  ) + ggtitle(paste0(samp, " - De Novo Clusters")) + theme(legend.position = "none")
+  
+  p_aud_sc <- FeaturePlot(
+    query,
+    reduction = native_umap,
+    features  = "predicted.celltype.score",
+    pt.size   = 0.35
+  ) +
+    scale_color_viridis_c(option = "magma", limits = c(0, 1)) +
+    ggtitle(paste0(samp, " - Prediction Confidence Score"))
+  
+  p_aud_lc <- DimPlot(
+    query,
+    reduction = native_umap,
+    group.by  = "low_confidence_flag",
+    cols      = c("High_Confidence" = "grey82", "Low_Confidence" = "#E41A1C"),
+    order     = "Low_Confidence",
+    pt.size   = 0.35
+  ) + ggtitle(paste0(samp, " - Low-Confidence Cells (< ", low_conf_cutoff, ")"))
+  
+  audit_plot_list[[samp]] <- (p_aud_cl | p_aud_sc | p_aud_lc)
+  
+  # 8. Collect transferred labels & ref.umap coordinates for exact-ID merge into integrated object
+  transferred_metadata_list[[samp]] <- data.frame(
+    cell_id                     = colnames(query),
+    source_sample_mapped        = samp,
+    unintegrated_cluster        = as.character(query$de_novo_cluster),
+    predicted.celltype          = query$predicted.celltype,
+    predicted.celltype.score    = as.numeric(query$predicted.celltype.score),
+    predicted.celltype.filtered = query$predicted.celltype.filtered,
+    low_confidence_flag         = query$low_confidence_flag,
+    refUMAP_1                   = q_ref_df$UMAP_1,
+    refUMAP_2                   = q_ref_df$UMAP_2,
+    stringsAsFactors            = FALSE
+  )
+  
+  # Optionally save mapped unintegrated sample RDS
+  if (isTRUE(save_mapped_queries)) {
+    saveRDS(query, file = file.path(output_dir, paste0(samp, "_mapped_to_reference.rds")))
+  }
+  
+  rm(query, anchors, q_ref_df)
+  gc(verbose = FALSE)
+}
+
+# Combine transferred labels across all 4 unintegrated samples
+all_transferred_df <- dplyr::bind_rows(transferred_metadata_list)
+cat("\nTotal mapped cells collected across all 4 unintegrated samples:", nrow(all_transferred_df), "\n")
+
+# Verify cell IDs are unique across the 4 unintegrated samples
+n_dup <- sum(duplicated(all_transferred_df$cell_id))
+if (n_dup > 0) {
+  warning("Found ", n_dup, " duplicated cell_ids across unintegrated samples! Keeping first occurrence.")
+  all_transferred_df <- all_transferred_df[!duplicated(all_transferred_df$cell_id), , drop = FALSE]
+}
+
+write.csv(
+  all_transferred_df,
+  file      = file.path(output_dir, "All_Samples_Transferred_Labels_Metadata.csv"),
+  row.names = FALSE
+)
+```
+
+---
+
+## 5. Transfer Labels from Unintegrated Samples to the RPCA-Integrated Object (Exact Cell-ID Match)
+
+We now import the RPCA-integrated Ganglioglioma Seurat object (`integrated_rds_path`), match cell IDs (`colnames(integrated_obj)`) directly against `all_transferred_df$cell_id`, attach the transferred labels (`predicted.celltype`, `predicted.celltype.score`, `predicted.celltype.filtered`, `low_confidence_flag`, `unintegrated_cluster`) as well as the combined `ref.umap` embeddings, and plot the integrated UMAP.
+
+```{r transfer_to_integrated_object, fig.width=18, fig.height=12}
+if (!file.exists(integrated_rds_path)) {
+  stop("Integrated Seurat RDS not found at: ", integrated_rds_path,
+       "\nPlease update 'integrated_rds_path' in Chunk 1.")
+}
+
+cat("Loading RPCA-integrated Ganglioglioma Seurat object...\n")
+integrated_obj <- readRDS(integrated_rds_path)
+cat("Loaded integrated object with", ncol(integrated_obj), "cells and reductions:",
+    paste(names(integrated_obj@reductions), collapse = ", "), "\n")
+
+# Exact cell-ID matching between unintegrated samples and integrated object
+int_cells <- colnames(integrated_obj)
+matched_idx <- match(int_cells, all_transferred_df$cell_id)
+n_matched <- sum(!is.na(matched_idx))
+
+cat(sprintf(
+  "Exact Cell-ID Match Summary: %d / %d integrated cells matched (%.2f%%).\n",
+  n_matched, length(int_cells), 100 * n_matched / length(int_cells)
+))
+
+if (n_matched == 0) {
+  stop("0 cell IDs matched between the unintegrated samples and integrated_obj!\n",
+       "Example unintegrated cell IDs: ", paste(head(all_transferred_df$cell_id, 3), collapse = ", "), "\n",
+       "Example integrated cell IDs:   ", paste(head(int_cells, 3), collapse = ", "))
+}
+
+# Attach transferred metadata columns to integrated_obj@meta.data via exact cell IDs
+meta_to_add <- all_transferred_df[matched_idx, c(
+  "source_sample_mapped",
+  "unintegrated_cluster",
+  "predicted.celltype",
+  "predicted.celltype.score",
+  "predicted.celltype.filtered",
+  "low_confidence_flag"
+), drop = FALSE]
+rownames(meta_to_add) <- int_cells
+
+# Mark any unmatched cells cleanly as NA / "Unmatched"
+meta_to_add$predicted.celltype[is.na(meta_to_add$predicted.celltype)] <- "Unmatched"
+meta_to_add$predicted.celltype.filtered[is.na(meta_to_add$predicted.celltype.filtered)] <- "Unmatched"
+meta_to_add$low_confidence_flag[is.na(meta_to_add$low_confidence_flag)] <- "Unmatched"
+
+integrated_obj <- AddMetaData(integrated_obj, metadata = meta_to_add)
+
+# Also attach combined ref.umap projection coordinates to integrated_obj
+if (all(!is.na(matched_idx))) {
+  ref_emb <- as.matrix(all_transferred_df[matched_idx, c("refUMAP_1", "refUMAP_2")])
+  rownames(ref_emb) <- int_cells
+  colnames(ref_emb) <- c("refUMAP_1", "refUMAP_2")
+  integrated_obj[["ref.umap"]] <- CreateDimReducObject(
+    embeddings = ref_emb,
+    key        = "refUMAP_",
+    assay      = DefaultAssay(integrated_obj)
+  )
+}
+
+cat("\nTransferred Label Counts in RPCA-Integrated Object by Sample:\n")
+print(table(
+  CellType = integrated_obj$predicted.celltype,
+  Sample   = integrated_obj$source_sample_mapped,
+  useNA    = "ifany"
+))
+
+# Resolve integrated UMAP reduction name (e.g., "umap.rpca" or "umap")
+int_umap_red <- resolve_umap_reduction(integrated_obj, preferred = integrated_umap_reduction)
+if (is.null(int_umap_red)) {
+  stop("No UMAP reduction found in integrated_obj! Available reductions: ",
+       paste(names(integrated_obj@reductions), collapse = ", "))
+}
+cat("Plotting integrated object on reduction:", int_umap_red, "\n")
+
+int_palette          <- c(ref_palette, "Unmatched" = "grey50")
+int_palette_filtered <- c(ref_palette_filtered, "Unmatched" = "grey50")
+
+# Panel 1: Integrated UMAP colored by raw transferred predicted.celltype
+p_int_pred <- DimPlot(
+  integrated_obj,
+  reduction = int_umap_red,
+  group.by  = "predicted.celltype",
+  cols      = int_palette,
+  label     = TRUE,
+  repel     = TRUE,
+  pt.size   = 0.3
+) + ggtitle(paste0("RPCA-Integrated UMAP (", int_umap_red, ") - Transferred Labels"))
+
+# Panel 2: Integrated UMAP colored by confidence-filtered labels
+p_int_filt <- DimPlot(
+  integrated_obj,
+  reduction = int_umap_red,
+  group.by  = "predicted.celltype.filtered",
+  cols      = int_palette_filtered,
+  label     = TRUE,
+  repel     = TRUE,
+  pt.size   = 0.3
+) + ggtitle(paste0("RPCA-Integrated UMAP - Filtered (Score < ", low_conf_cutoff, " = Low_Confidence)"))
+
+# Panel 3: Integrated UMAP colored by prediction score
+p_int_score <- FeaturePlot(
+  integrated_obj,
+  reduction = int_umap_red,
+  features  = "predicted.celltype.score",
+  pt.size   = 0.3
+) +
+  scale_color_viridis_c(option = "magma", limits = c(0, 1)) +
+  ggtitle("RPCA-Integrated UMAP - predicted.celltype.score")
+
+# Panel 4: Integrated UMAP colored by sample region
+p_int_samp <- DimPlot(
+  integrated_obj,
+  reduction = int_umap_red,
+  group.by  = "source_sample_mapped",
+  pt.size   = 0.3
+) + ggtitle("RPCA-Integrated UMAP - Sample Region")
+
+p_int_4panel <- (p_int_pred | p_int_filt) / (p_int_score | p_int_samp) +
+  plot_annotation(
+    title = paste0("RPCA-Integrated Ganglioglioma Cohort (n = ", ncol(integrated_obj),
+                   " cells) - Transferred Reference Labels"),
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 15))
+  )
+
+print(p_int_4panel)
+
+# Split UMAP by sample region
+p_int_split <- DimPlot(
+  integrated_obj,
+  reduction = int_umap_red,
+  group.by  = "predicted.celltype",
+  split.by  = "source_sample_mapped",
+  cols      = int_palette,
+  ncol      = 2,
+  pt.size   = 0.3
+) + ggtitle("RPCA-Integrated UMAP - Transferred Labels Split by Sample")
+
+print(p_int_split)
+
+# Save Integrated UMAP PDFs and updated integrated Seurat object
+ggsave(
+  filename = file.path(output_dir, "Integrated_RPCA_Transferred_Labels_UMAP.pdf"),
+  plot     = p_int_4panel,
+  width    = 18,
+  height   = 13
+)
+ggsave(
+  filename = file.path(output_dir, "Integrated_RPCA_Transferred_Labels_SplitBySample.pdf"),
+  plot     = p_int_split,
+  width    = 16,
+  height   = 12
+)
+
+out_int_rds <- file.path(output_dir, "integrated_ganglioglioma_with_transferred_labels.rds")
+saveRDS(integrated_obj, file = out_int_rds)
+cat("Saved updated RPCA-integrated Seurat object to:\n  ", out_int_rds, "\n")
+```
+
+---
+
+## 6. Low-Confidence Cell Audit Across Unintegrated De Novo Clusters
+
+In brain tumor datasets such as Ganglioglioma, cells with systematically low reference mapping confidence (`predicted.celltype.score < low_conf_cutoff`) often correspond to **aberrant neoplastic/hybrid glioneuronal states** or **low-quality/doublet clusters** that do not map cleanly onto any healthy reference cell type.
+
+This section audits `predicted.celltype.score` across every sample's **unintegrated (de novo) clusters**:
+1. **Violin + Boxplot** of `predicted.celltype.score` per de novo cluster (ordered from lowest to highest median score, with the `low_conf_cutoff` dashed red line).
+2. **Stacked Barplot** showing the percentage of `Low_Confidence` vs. `High_Confidence` cells per de novo cluster.
+3. **Per-Sample Spatial Audit UMAPs** displaying de novo clusters, `predicted.celltype.score`, and `Low_Confidence` cells side-by-side.
+4. **Cluster-Level Audit Summary Table** exported to `Low_Confidence_DeNovo_Cluster_Audit.csv`.
+
+```{r audit_low_confidence_clusters, fig.width=18, fig.height=12}
+# 1. Compute per-sample, per-de-novo-cluster confidence statistics
+cluster_audit_df <- all_transferred_df %>%
+  dplyr::group_by(source_sample_mapped, unintegrated_cluster) %>%
+  dplyr::summarise(
+    n_cells              = dplyr::n(),
+    median_score         = median(predicted.celltype.score, na.rm = TRUE),
+    mean_score           = mean(predicted.celltype.score, na.rm = TRUE),
+    q25_score            = quantile(predicted.celltype.score, 0.25, na.rm = TRUE),
+    n_low_conf           = sum(predicted.celltype.score < low_conf_cutoff, na.rm = TRUE),
+    pct_low_conf         = 100 * mean(predicted.celltype.score < low_conf_cutoff, na.rm = TRUE),
+    top_predicted_type   = names(sort(table(predicted.celltype), decreasing = TRUE))[1],
+    pct_top_type         = 100 * max(table(predicted.celltype)) / dplyr::n(),
+    .groups              = "drop"
+  ) %>%
+  dplyr::arrange(source_sample_mapped, median_score)
+
+write.csv(
+  cluster_audit_df,
+  file      = file.path(output_dir, "Low_Confidence_DeNovo_Cluster_Audit.csv"),
+  row.names = FALSE
+)
+
+knitr::kable(
+  cluster_audit_df,
+  digits  = 3,
+  caption = paste0("Low-Confidence Audit Across Unintegrated De Novo Clusters (Cutoff < ", low_conf_cutoff, ")")
+)
+
+# 2. Violin + Boxplot of predicted.celltype.score across de novo clusters for each sample
+vln_audit_plots <- lapply(names(unintegrated_sample_paths), function(samp) {
+  sub_df <- all_transferred_df %>% dplyr::filter(source_sample_mapped == samp)
+  # Order de novo clusters from lowest to highest median prediction score
+  cl_order <- sub_df %>%
+    dplyr::group_by(unintegrated_cluster) %>%
+    dplyr::summarise(med = median(predicted.celltype.score, na.rm = TRUE), .groups = "drop") %>%
+    dplyr::arrange(med) %>%
+    dplyr::pull(unintegrated_cluster)
+  sub_df$unintegrated_cluster <- factor(sub_df$unintegrated_cluster, levels = cl_order)
+  
+  ggplot(sub_df, aes(x = unintegrated_cluster, y = predicted.celltype.score, fill = unintegrated_cluster)) +
+    geom_violin(scale = "width", trim = TRUE, alpha = 0.75) +
+    geom_boxplot(width = 0.18, outlier.size = 0.3, fill = "white", alpha = 0.85) +
+    geom_hline(yintercept = low_conf_cutoff, linetype = "dashed", color = "#E41A1C", linewidth = 0.8) +
+    scale_y_continuous(limits = c(0, 1.02), breaks = seq(0, 1, 0.2)) +
+    labs(
+      title    = paste0(samp, " - predicted.celltype.score Across De Novo Clusters"),
+      subtitle = paste0("Ordered by median score | Dashed red = low-confidence cutoff (", low_conf_cutoff, ")"),
+      x        = "Unintegrated De Novo Cluster",
+      y        = "predicted.celltype.score"
+    ) +
+    theme_bw(base_size = 11) +
+    theme(
+      legend.position = "none",
+      axis.text.x     = element_text(angle = 45, hjust = 1),
+      plot.title      = element_text(face = "bold", size = 11)
+    )
+})
+
+p_audit_violins <- wrap_plots(vln_audit_plots, ncol = 2) +
+  plot_annotation(
+    title = "Low-Confidence Audit: predicted.celltype.score Across Unintegrated De Novo Clusters",
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 15))
+  )
+
+print(p_audit_violins)
+
+ggsave(
+  filename = file.path(output_dir, "Audit_PredictedScore_Violins_DeNovo_Clusters.pdf"),
+  plot     = p_audit_violins,
+  width    = 18,
+  height   = 11
+)
+
+# 3. Barplot of % Low-Confidence cells per de novo cluster (sorted independently per sample)
+bar_audit_plots <- lapply(names(unintegrated_sample_paths), function(samp) {
+  sub_aud <- cluster_audit_df %>%
+    dplyr::filter(source_sample_mapped == samp) %>%
+    dplyr::arrange(dplyr::desc(pct_low_conf)) %>%
+    dplyr::mutate(unintegrated_cluster = factor(unintegrated_cluster, levels = unintegrated_cluster))
+  
+  ggplot(sub_aud, aes(x = unintegrated_cluster, y = pct_low_conf, fill = pct_low_conf)) +
+    geom_col(color = "grey30", linewidth = 0.25) +
+    geom_text(aes(label = sprintf("%.0f%%", pct_low_conf)), vjust = -0.35, size = 3) +
+    scale_fill_gradient(low = "grey80", high = "#E41A1C", limits = c(0, 100), name = "% Low-Conf") +
+    scale_y_continuous(limits = c(0, 110)) +
+    labs(
+      title = paste0(samp, " - % Low-Confidence Cells (< ", low_conf_cutoff, ")"),
+      x     = "Unintegrated De Novo Cluster",
+      y     = "Low-Confidence Cells (%)"
+    ) +
+    theme_bw(base_size = 11) +
+    theme(
+      axis.text.x = element_text(angle = 45, hjust = 1),
+      plot.title  = element_text(face = "bold", size = 11)
+    )
+})
+
+p_audit_bars <- wrap_plots(bar_audit_plots, ncol = 2) +
+  plot_layout(guides = "collect") +
+  plot_annotation(
+    title = paste0("Percentage of Low-Confidence Cells (Score < ", low_conf_cutoff, ") per Unintegrated De Novo Cluster"),
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 14))
+  )
+
+print(p_audit_bars)
+
+ggsave(
+  filename = file.path(output_dir, "Audit_Pct_LowConfidence_Per_DeNovo_Cluster.pdf"),
+  plot     = p_audit_bars,
+  width    = 16,
+  height   = 9
+)
+
+# 4. Per-sample 3-panel UMAP audit (De Novo Clusters | Prediction Score | Low-Confidence Flag)
+p_audit_umaps_all <- wrap_plots(audit_plot_list, ncol = 1)
+print(p_audit_umaps_all)
+
+ggsave(
+  filename = file.path(output_dir, "Audit_LowConfidence_DeNovo_UMAPs_AllSamples.pdf"),
+  plot     = p_audit_umaps_all,
+  width    = 18,
+  height   = 5.5 * length(audit_plot_list)
+)
+```
+
+---
+
+## Session Information
+
+```{r session_info}
+sessionInfo()
+```
