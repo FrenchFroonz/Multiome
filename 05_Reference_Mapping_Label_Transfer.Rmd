@@ -39,7 +39,8 @@ Replace the `/PATH/TO/...` placeholders and `ref_celltype_col` with your actual 
 # ==============================================================================
 # 1. Input Seurat Object Paths (Fill in your server paths below)
 # ==============================================================================
-reference_rds_path  <- "/data-pure/workspace/fdervis/Ganglioglioma/Regal_Reference/Supplementary information 2 SnRNA-seq Seurat object.rds"
+reference_name     <- "Wang2025"
+reference_rds_path <- "/data-pure/workspace/fdervis/Ganglioglioma/Wang_Reference/wang2025_slim.rds"
 integrated_rds_path <- "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data/int_dynf_sct_rpca.Rds"
 
 unintegrated_sample_paths <- c(
@@ -49,16 +50,14 @@ unintegrated_sample_paths <- c(
   GG001TB  = "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data/filtered_GG001TB_SCT.rds"
 )
 
-
-
 # ==============================================================================
 # 2. Metadata Column & Reduction Settings
 # ==============================================================================
 # Single cell-type annotation column in the public reference object:
-ref_celltype_col <- "cell_subtype"
+ref_celltype_col <- "type_updated"
 
 # Reduction names in the reference object (auto-checked in Chunk 3):
-ref_pca_reduction  <- "pca"
+ref_pca_reduction <- "pca"
 ref_umap_reduction <- "umap"
 
 # De novo cluster column in each unintegrated query sample (fallback: active Idents):
@@ -66,21 +65,22 @@ query_cluster_col <- "seurat_clusters"
 
 # Preferred UMAP reduction name in each unintegrated sample & in the integrated object
 # (script will auto-fallback to the first available UMAP reduction if named differently):
-query_umap_reduction      <- "umap"
+query_umap_reduction <- "umap"
 integrated_umap_reduction <- "umap.rpca"
 
 # ==============================================================================
 # 3. Mapping, Filtering & Output Settings
 # ==============================================================================
-dims_use             <- 1:30
-low_conf_cutoff      <- 0.50   # Flag cells with predicted.celltype.score < 0.50 as "Low_Confidence"
+dims_use <- 1:30
+low_conf_cutoff <- 0.50 # Flag cells with predicted.celltype.score < 0.50 as "Low_Confidence"
 # Lightweight per-sample mapping outputs (<sample>_mapping_results.rds: labels, scores, ref.umap)
 # are ALWAYS saved safely. Keep save_full_query_rds = FALSE to avoid C-stack overflow when
 # serializing large Seurat SCT + MapQuery objects under Linux's default 8 MB C stack limit.
-save_full_query_rds  <- FALSE
-output_dir           <- "./outputs/05_Reference_Mapping"
+save_full_query_rds <- FALSE
+output_dir <- paste0("./outputs/05_Reference_Mapping_", reference_name)
 dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
+cat("Reference Name:     ", reference_name, "\n")
 cat("Reference RDS:      ", reference_rds_path, "\n")
 cat("Integrated RDS:     ", integrated_rds_path, "\n")
 cat("Unintegrated samples:", paste(names(unintegrated_sample_paths), collapse = ", "), "\n")
@@ -122,47 +122,93 @@ For `MapQuery(..., reduction.model = ref_umap_reduction)` to project query cells
 
 ```{r load_and_validate_reference, fig.width=10, fig.height=7}
 if (!file.exists(reference_rds_path)) {
-  stop("Reference Seurat RDS not found at: ", reference_rds_path,
-       "\nPlease update 'reference_rds_path' in Chunk 1.")
+  stop(
+    "Reference Seurat RDS not found at: ", reference_rds_path,
+    "\nPlease update 'reference_rds_path' in Chunk 1."
+  )
 }
 
 cat("Loading public reference Seurat object...\n")
 reference <- readRDS(reference_rds_path)
-cat("Loaded reference with", ncol(reference), "cells and assays:",
-    paste(names(reference@assays), collapse = ", "), "\n")
+cat(
+  "Loaded reference with", ncol(reference), "cells and assays:",
+  paste(names(reference@assays), collapse = ", "), "\n"
+)
 cat("Available reductions in reference:", paste(names(reference@reductions), collapse = ", "), "\n")
 
 # 1. Verify annotation column
 if (!ref_celltype_col %in% colnames(reference@meta.data)) {
-  stop("Column '", ref_celltype_col, "' not found in reference@meta.data.\n",
-       "Available metadata columns:\n  ", paste(colnames(reference@meta.data), collapse = ", "))
+  stop(
+    "Column '", ref_celltype_col, "' not found in reference@meta.data.\n",
+    "Available metadata columns:\n  ", paste(colnames(reference@meta.data), collapse = ", ")
+  )
 }
 reference@meta.data[[ref_celltype_col]] <- as.character(reference@meta.data[[ref_celltype_col]])
 cat("Reference cell types (", length(unique(reference@meta.data[[ref_celltype_col]])), "):\n", sep = "")
 print(table(reference@meta.data[[ref_celltype_col]]))
 
-# 2. Ensure SCT assay is active
-if (!"SCT" %in% names(reference@assays)) {
-  stop("Reference object does not contain an 'SCT' assay. Available assays: ",
-       paste(names(reference@assays), collapse = ", "))
+# 2. Auto-detect Reference Assay & Normalization Method ("SCT" vs "LogNormalize")
+if ("SCT" %in% names(reference@assays)) {
+  ref_assay            <- "SCT"
+  transfer_norm_method <- "SCT"
+} else if ("RNA" %in% names(reference@assays)) {
+  ref_assay            <- "RNA"
+  transfer_norm_method <- "LogNormalize"
+} else {
+  ref_assay            <- DefaultAssay(reference)
+  transfer_norm_method <- if (ref_assay == "SCT") "SCT" else "LogNormalize"
 }
-DefaultAssay(reference) <- "SCT"
+DefaultAssay(reference) <- ref_assay
+cat(sprintf("Using reference assay '%s' with normalization.method = '%s'.\n",
+            ref_assay, transfer_norm_method))
 
-# 3. Verify PCA reduction
+# If using RNA/LogNormalize, verify normalized 'data' layer & variable features exist
+if (transfer_norm_method == "LogNormalize") {
+  if (inherits(reference[[ref_assay]], "Assay5") && length(Layers(reference[[ref_assay]])) > 1) {
+    reference[[ref_assay]] <- JoinLayers(reference[[ref_assay]])
+  }
+  if (!"data" %in% Layers(reference[[ref_assay]])) {
+    cat("Normalizing reference RNA assay (LogNormalize)...\n")
+    reference <- NormalizeData(reference, assay = ref_assay, verbose = FALSE)
+  }
+  if (length(VariableFeatures(reference)) == 0) {
+    reference <- FindVariableFeatures(reference, assay = ref_assay, nfeatures = 3000, verbose = FALSE)
+  }
+}
+
+# 3. Verify or auto-detect PCA reduction
 if (!ref_pca_reduction %in% names(reference@reductions)) {
-  cat("PCA reduction '", ref_pca_reduction, "' not found in reference; computing RunPCA() on SCT...\n", sep = "")
-  reference <- RunPCA(reference, assay = "SCT", npcs = max(dims_use), verbose = FALSE)
-  ref_pca_reduction <- "pca"
+  pca_candidates <- intersect(c("pca", "integrated.rpca", "rpca", "spca", "harmony"), names(reference@reductions))
+  if (length(pca_candidates) > 0) {
+    ref_pca_reduction <- pca_candidates[1]
+    cat("Auto-detected reference PCA/latent reduction:", ref_pca_reduction, "\n")
+  } else {
+    cat("No PCA reduction found in reference; computing RunPCA() on", ref_assay, "...\n")
+    if (transfer_norm_method == "LogNormalize") {
+      reference <- ScaleData(reference, assay = ref_assay, features = VariableFeatures(reference), verbose = FALSE)
+    }
+    reference <- RunPCA(reference, assay = ref_assay, npcs = max(dims_use), verbose = FALSE)
+    ref_pca_reduction <- "pca"
+  }
 }
 
 # 4. Verify UMAP reduction and uwot model (return.model = TRUE)
+if (!ref_umap_reduction %in% names(reference@reductions)) {
+  umap_candidates <- names(reference@reductions)[grepl("umap", names(reference@reductions), ignore.case = TRUE)]
+  if (length(umap_candidates) > 0) {
+    ref_umap_reduction <- umap_candidates[1]
+    cat("Auto-detected reference UMAP reduction:", ref_umap_reduction, "\n")
+  }
+}
 has_umap <- ref_umap_reduction %in% names(reference@reductions)
 has_umap_model <- has_umap && !is.null(Misc(reference[[ref_umap_reduction]], slot = "model"))
 
 if (!has_umap || !has_umap_model) {
   cat("Reference UMAP '", ref_umap_reduction,
-      "' is missing or was not built with return.model = TRUE.\n",
-      "Computing RunUMAP(..., return.model = TRUE) on '", ref_pca_reduction, "'...\n", sep = "")
+    "' is missing or was not built with return.model = TRUE.\n",
+    "Computing RunUMAP(..., return.model = TRUE) on '", ref_pca_reduction, "'...\n",
+    sep = ""
+  )
   reference <- RunUMAP(
     object         = reference,
     reduction      = ref_pca_reduction,
@@ -223,14 +269,18 @@ Running each unintegrated sample in its own dedicated chunk (`4a`–`4d`) keeps 
 ```{r define_map_single_sample}
 # Containers to store results across all 4 samples without keeping all 4 Seurat objects in RAM
 transferred_metadata_list <- list()
-audit_plot_list           <- list()
+audit_plot_list <- list()
 
 # Helper to find the native de novo UMAP reduction inside a query object
 resolve_umap_reduction <- function(obj, preferred = "umap") {
   reds <- names(obj@reductions)
-  if (preferred %in% reds) return(preferred)
+  if (preferred %in% reds) {
+    return(preferred)
+  }
   umap_candidates <- reds[grepl("umap", reds, ignore.case = TRUE) & reds != "ref.umap"]
-  if (length(umap_candidates) > 0) return(umap_candidates[1])
+  if (length(umap_candidates) > 0) {
+    return(umap_candidates[1])
+  }
   return(NULL)
 }
 
@@ -240,43 +290,56 @@ map_single_sample <- function(samp) {
   cat("Mapping unintegrated sample:", samp, "\n")
   cat("Path:", samp_path, "\n")
   cat("====================================================================\n")
-  
+
   if (!file.exists(samp_path)) {
     stop("Unintegrated sample RDS not found for '", samp, "' at: ", samp_path)
   }
-  
+
   query <- readRDS(samp_path)
-  cat("Loaded", samp, "with", ncol(query), "cells and assays:",
-      paste(names(query@assays), collapse = ", "), "\n")
-  
-  # 1. Ensure SCT assay exists (skip SCTransform if already present, run only if missing)
-  if (!"SCT" %in% names(query@assays)) {
-    cat("  'SCT' assay not found in", samp, "-> running SCTransform()...\n")
-    DefaultAssay(query) <- if ("RNA" %in% names(query@assays)) "RNA" else DefaultAssay(query)
-    query <- tryCatch(
-      SCTransform(query, vst.flavor = "v2", verbose = FALSE),
-      error = function(e) {
-        message("  vst.flavor = 'v2' unavailable (", e$message, "); running default SCTransform()...")
-        SCTransform(query, verbose = FALSE)
-      }
-    )
+  cat(
+    "Loaded", samp, "with", ncol(query), "cells and assays:",
+    paste(names(query@assays), collapse = ", "), "\n"
+  )
+
+  # 1. Align query assay & normalization method to match the reference ("SCT" vs "LogNormalize")
+  if (transfer_norm_method == "SCT") {
+    if (!"SCT" %in% names(query@assays)) {
+      cat("  'SCT' assay not found in", samp, "-> running SCTransform()...\n")
+      DefaultAssay(query) <- if ("RNA" %in% names(query@assays)) "RNA" else DefaultAssay(query)
+      query <- tryCatch(
+        SCTransform(query, vst.flavor = "v2", verbose = FALSE),
+        error = function(e) {
+          message("  vst.flavor = 'v2' unavailable (", e$message, "); running default SCTransform()...")
+          SCTransform(query, verbose = FALSE)
+        }
+      )
+    } else {
+      cat("  'SCT' assay already present in", samp, "-> skipping SCTransform().\n")
+    }
+    query_assay <- "SCT"
   } else {
-    cat("  'SCT' assay already present in", samp, "-> skipping SCTransform().\n")
+    query_assay <- if ("RNA" %in% names(query@assays)) "RNA" else DefaultAssay(query)
+    DefaultAssay(query) <- query_assay
+    if (inherits(query[[query_assay]], "Assay5") && length(Layers(query[[query_assay]])) > 1) {
+      query[[query_assay]] <- JoinLayers(query[[query_assay]])
+    }
+    cat("  Normalizing query '", query_assay, "' assay with LogNormalize to match reference...\n", sep = "")
+    query <- NormalizeData(query, assay = query_assay, verbose = FALSE)
   }
-  DefaultAssay(query) <- "SCT"
-  
-  # 2. Verify native de novo UMAP exists (compute on SCT if missing)
+  DefaultAssay(query) <- query_assay
+
+  # 2. Verify native de novo UMAP exists (compute if missing)
   native_umap <- resolve_umap_reduction(query, preferred = query_umap_reduction)
   if (is.null(native_umap)) {
-    cat("  No native UMAP found in", samp, "-> computing PCA + UMAP on SCT...\n")
+    cat("  No native UMAP found in", samp, "-> computing PCA + UMAP on", query_assay, "...\n")
     if (!"pca" %in% names(query@reductions)) {
-      query <- RunPCA(query, assay = "SCT", npcs = max(dims_use), verbose = FALSE)
+      query <- RunPCA(query, assay = query_assay, npcs = max(dims_use), verbose = FALSE)
     }
     query <- RunUMAP(query, reduction = "pca", dims = dims_use, verbose = FALSE)
     native_umap <- "umap"
   }
   cat("  Using native de novo UMAP reduction:", native_umap, "\n")
-  
+
   # Resolve de novo cluster vector for the low-confidence audit
   if (query_cluster_col %in% colnames(query@meta.data)) {
     de_novo_clusters <- as.character(query@meta.data[[query_cluster_col]])
@@ -284,37 +347,56 @@ map_single_sample <- function(samp) {
     de_novo_clusters <- as.character(Idents(query))
   }
   query$de_novo_cluster <- factor(de_novo_clusters)
-  
-  # 3. FindTransferAnchors (SCT -> SCT)
-  cat("  Running FindTransferAnchors (normalization.method = 'SCT', dims = 1:", max(dims_use), ")...\n", sep = "")
-  anchors <- tryCatch({
+
+  # 3. FindTransferAnchors (matching reference normalization.method)
+  cat("  Running FindTransferAnchors (normalization.method = '", transfer_norm_method,
+      "', dims = 1:", max(dims_use), ")...\n", sep = "")
+  anchors <- if (transfer_norm_method == "SCT") {
+    tryCatch(
+      {
+        FindTransferAnchors(
+          reference            = reference,
+          query                = query,
+          reference.assay      = ref_assay,
+          query.assay          = query_assay,
+          normalization.method = "SCT",
+          reference.reduction  = ref_pca_reduction,
+          dims                 = dims_use,
+          recompute.residuals  = TRUE,
+          verbose              = FALSE
+        )
+      },
+      error = function(e) {
+        message(
+          "  Note: recompute.residuals = TRUE failed (", e$message,
+          "); retrying with recompute.residuals = FALSE..."
+        )
+        FindTransferAnchors(
+          reference            = reference,
+          query                = query,
+          reference.assay      = ref_assay,
+          query.assay          = query_assay,
+          normalization.method = "SCT",
+          reference.reduction  = ref_pca_reduction,
+          dims                 = dims_use,
+          recompute.residuals  = FALSE,
+          verbose              = FALSE
+        )
+      }
+    )
+  } else {
     FindTransferAnchors(
       reference            = reference,
       query                = query,
-      reference.assay      = "SCT",
-      query.assay          = "SCT",
-      normalization.method = "SCT",
+      reference.assay      = ref_assay,
+      query.assay          = query_assay,
+      normalization.method = "LogNormalize",
       reference.reduction  = ref_pca_reduction,
       dims                 = dims_use,
-      recompute.residuals  = TRUE,
       verbose              = FALSE
     )
-  }, error = function(e) {
-    message("  Note: recompute.residuals = TRUE failed (", e$message,
-            "); retrying with recompute.residuals = FALSE...")
-    FindTransferAnchors(
-      reference            = reference,
-      query                = query,
-      reference.assay      = "SCT",
-      query.assay          = "SCT",
-      normalization.method = "SCT",
-      reference.reduction  = ref_pca_reduction,
-      dims                 = dims_use,
-      recompute.residuals  = FALSE,
-      verbose              = FALSE
-    )
-  })
-  
+  }
+
   # 4. MapQuery (Transfer labels + project into ref.umap)
   cat("  Running MapQuery()...\n")
   query <- MapQuery(
@@ -326,7 +408,7 @@ map_single_sample <- function(samp) {
     reduction.model     = ref_umap_reduction,
     verbose             = FALSE
   )
-  
+
   # 5. Apply configurable low-confidence cutoff
   query$predicted.celltype <- as.character(query$predicted.celltype)
   query$low_confidence_flag <- ifelse(
@@ -339,24 +421,26 @@ map_single_sample <- function(samp) {
     "Low_Confidence",
     query$predicted.celltype
   )
-  
+
   pct_low <- 100 * mean(query$predicted.celltype.score < low_conf_cutoff, na.rm = TRUE)
-  cat(sprintf("  Completed %s | Median score: %.3f | Low-confidence (< %.2f): %.1f%% (%d / %d cells)\n",
-              samp,
-              median(query$predicted.celltype.score, na.rm = TRUE),
-              low_conf_cutoff,
-              pct_low,
-              sum(query$predicted.celltype.score < low_conf_cutoff, na.rm = TRUE),
-              ncol(query)))
-  
+  cat(sprintf(
+    "  Completed %s | Median score: %.3f | Low-confidence (< %.2f): %.1f%% (%d / %d cells)\n",
+    samp,
+    median(query$predicted.celltype.score, na.rm = TRUE),
+    low_conf_cutoff,
+    pct_low,
+    sum(query$predicted.celltype.score < low_conf_cutoff, na.rm = TRUE),
+    ncol(query)
+  ))
+
   # 5b. Extract lightweight metadata, native UMAP, and ref.umap (flat data.frame — zero C-stack risk)
   q_ref_df <- as.data.frame(Embeddings(query, reduction = "ref.umap"))
   colnames(q_ref_df)[1:2] <- c("UMAP_1", "UMAP_2")
   q_ref_df$predicted.celltype <- query$predicted.celltype
-  
+
   q_native_df <- as.data.frame(Embeddings(query, reduction = native_umap))
   colnames(q_native_df)[1:2] <- c("nativeUMAP_1", "nativeUMAP_2")
-  
+
   samp_meta_df <- data.frame(
     cell_id                     = colnames(query),
     source_sample_mapped        = samp,
@@ -371,7 +455,7 @@ map_single_sample <- function(samp) {
     refUMAP_2                   = q_ref_df$UMAP_2,
     stringsAsFactors            = FALSE
   )
-  
+
   # Always save lightweight per-sample mapping results (.rds & .csv) cleanly to disk
   pred_score_mat <- tryCatch(
     as.matrix(GetAssayData(query, assay = "prediction.score.celltype", layer = "data")),
@@ -386,9 +470,11 @@ map_single_sample <- function(samp) {
     file      = file.path(output_dir, paste0(samp, "_transferred_labels.csv")),
     row.names = FALSE
   )
-  cat("  Saved lightweight mapping results to:",
-      file.path(output_dir, paste0(samp, "_mapping_results.rds")), "\n")
-  
+  cat(
+    "  Saved lightweight mapping results to:",
+    file.path(output_dir, paste0(samp, "_mapping_results.rds")), "\n"
+  )
+
   # 6. Plot Side-by-Side UMAPs: Native De Novo UMAP + Projected ref.umap + Filtered UMAP
   cat("  Plotting and saving UMAPs for", samp, "...\n")
   p_native <- DimPlot(
@@ -403,12 +489,16 @@ map_single_sample <- function(samp) {
   ) +
     NoLegend() +
     ggtitle(paste0(samp, " - Native UMAP (", native_umap, ")\nTransferred Labels"))
-  
+
   p_ref_proj <- ggplot() +
-    geom_point(data = ref_umap_df, aes(x = UMAP_1, y = UMAP_2),
-               color = "grey88", size = 0.2, alpha = 0.5) +
-    geom_point(data = q_ref_df, aes(x = UMAP_1, y = UMAP_2, color = predicted.celltype),
-               size = 0.45, alpha = 0.85) +
+    geom_point(
+      data = ref_umap_df, aes(x = UMAP_1, y = UMAP_2),
+      color = "grey88", size = 0.2, alpha = 0.5
+    ) +
+    geom_point(
+      data = q_ref_df, aes(x = UMAP_1, y = UMAP_2, color = predicted.celltype),
+      size = 0.45, alpha = 0.85
+    ) +
     scale_color_manual(values = ref_palette, name = "Predicted Cell Type") +
     labs(
       title = paste0(samp, " - Projected onto Reference UMAP (ref.umap)\n(Grey = Reference Background)"),
@@ -417,7 +507,7 @@ map_single_sample <- function(samp) {
     ) +
     theme_classic(base_size = 11) +
     theme(legend.position = "none")
-  
+
   p_filtered <- DimPlot(
     query,
     reduction = native_umap,
@@ -429,32 +519,35 @@ map_single_sample <- function(samp) {
     raster    = (ncol(query) > 30000)
   ) +
     ggtitle(paste0(samp, " - Native UMAP (Score < ", low_conf_cutoff, " = Low_Confidence)"))
-  
+
   p_samp_combined <- (p_native | p_ref_proj | p_filtered) +
     plot_annotation(
       title = paste0("Sample ", samp, " - Seurat SCT Reference Mapping (n = ", ncol(query), " cells)"),
       theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 14))
     )
-  
-  tryCatch({
-    print(p_samp_combined)
-    ggsave(
-      filename = file.path(output_dir, paste0(samp, "_unintegrated_mapped_UMAPs.pdf")),
-      plot     = p_samp_combined,
-      width    = 22,
-      height   = 7
-    )
-  }, error = function(e) {
-    message("  Warning: PDF save failed for ", samp, " (", e$message, "); saving PNG fallback...")
-    ggsave(
-      filename = file.path(output_dir, paste0(samp, "_unintegrated_mapped_UMAPs.png")),
-      plot     = p_samp_combined,
-      width    = 22,
-      height   = 7,
-      dpi      = 200
-    )
-  })
-  
+
+  tryCatch(
+    {
+      print(p_samp_combined)
+      ggsave(
+        filename = file.path(output_dir, paste0(samp, "_unintegrated_mapped_UMAPs.pdf")),
+        plot     = p_samp_combined,
+        width    = 22,
+        height   = 7
+      )
+    },
+    error = function(e) {
+      message("  Warning: PDF save failed for ", samp, " (", e$message, "); saving PNG fallback...")
+      ggsave(
+        filename = file.path(output_dir, paste0(samp, "_unintegrated_mapped_UMAPs.png")),
+        plot     = p_samp_combined,
+        width    = 22,
+        height   = 7,
+        dpi      = 200
+      )
+    }
+  )
+
   # 7. Prepare per-sample low-confidence UMAP audit panel (stored for Section 6)
   p_aud_cl <- DimPlot(
     query,
@@ -464,7 +557,7 @@ map_single_sample <- function(samp) {
     repel     = TRUE,
     pt.size   = 0.35
   ) + ggtitle(paste0(samp, " - De Novo Clusters")) + theme(legend.position = "none")
-  
+
   p_aud_sc <- FeaturePlot(
     query,
     reduction = native_umap,
@@ -473,7 +566,7 @@ map_single_sample <- function(samp) {
   ) +
     scale_color_viridis_c(option = "magma", limits = c(0, 1)) +
     ggtitle(paste0(samp, " - Prediction Confidence Score"))
-  
+
   p_aud_lc <- DimPlot(
     query,
     reduction = native_umap,
@@ -482,7 +575,7 @@ map_single_sample <- function(samp) {
     order     = "Low_Confidence",
     pt.size   = 0.35
   ) + ggtitle(paste0(samp, " - Low-Confidence Cells (< ", low_conf_cutoff, ")"))
-  
+
   p_aud_panel <- (p_aud_cl | p_aud_sc | p_aud_lc)
   ggsave(
     filename = file.path(output_dir, paste0(samp, "_low_confidence_audit_UMAP.pdf")),
@@ -490,26 +583,33 @@ map_single_sample <- function(samp) {
     width    = 18,
     height   = 5.5
   )
-  
+
   # 8. Optional full Seurat RDS save (disabled by default to avoid Linux 8 MB C-stack overflow)
   if (isTRUE(save_full_query_rds)) {
     cat("  Attempting optional full Seurat RDS save for", samp, "...\n")
     rds_out <- file.path(output_dir, paste0(samp, "_mapped_to_reference.rds"))
-    tryCatch({
-      query@commands <- list()
-      query@tools    <- list()
-      saveRDS(query, file = rds_out)
-    }, error = function(e) {
-      message("  Note: Full Seurat saveRDS skipped for ", samp, " (", e$message,
-              "). Lightweight mapping results are already safely saved in ",
-              samp, "_mapping_results.rds.")
-    })
+    tryCatch(
+      {
+        query@commands <- list()
+        query@tools <- list()
+        saveRDS(query, file = rds_out)
+      },
+      error = function(e) {
+        message(
+          "  Note: Full Seurat saveRDS skipped for ", samp, " (", e$message,
+          "). Lightweight mapping results are already safely saved in ",
+          samp, "_mapping_results.rds."
+        )
+      }
+    )
   }
-  
-  rm(query, anchors, q_ref_df, q_native_df, pred_score_mat,
-     p_native, p_ref_proj, p_filtered, p_samp_combined)
+
+  rm(
+    query, anchors, q_ref_df, q_native_df, pred_score_mat,
+    p_native, p_ref_proj, p_filtered, p_samp_combined
+  )
   gc(verbose = FALSE)
-  
+
   return(list(metadata = samp_meta_df, audit_plot = p_aud_panel))
 }
 ```
@@ -519,8 +619,9 @@ map_single_sample <- function(samp) {
 ```{r map_GG001AC, fig.width=20, fig.height=7}
 res_AC <- map_single_sample("GG001AC")
 transferred_metadata_list[["GG001AC"]] <- res_AC$metadata
-audit_plot_list[["GG001AC"]]           <- res_AC$audit_plot
-rm(res_AC); gc(verbose = FALSE)
+audit_plot_list[["GG001AC"]] <- res_AC$audit_plot
+rm(res_AC)
+gc(verbose = FALSE)
 ```
 
 ### 4b. Map Sample 2: `GG001IF`
@@ -528,8 +629,9 @@ rm(res_AC); gc(verbose = FALSE)
 ```{r map_GG001IF, fig.width=20, fig.height=7}
 res_IF <- map_single_sample("GG001IF")
 transferred_metadata_list[["GG001IF"]] <- res_IF$metadata
-audit_plot_list[["GG001IF"]]           <- res_IF$audit_plot
-rm(res_IF); gc(verbose = FALSE)
+audit_plot_list[["GG001IF"]] <- res_IF$audit_plot
+rm(res_IF)
+gc(verbose = FALSE)
 ```
 
 ### 4c. Map Sample 3: `GG001AMY`
@@ -537,8 +639,9 @@ rm(res_IF); gc(verbose = FALSE)
 ```{r map_GG001AMY, fig.width=20, fig.height=7}
 res_AMY <- map_single_sample("GG001AMY")
 transferred_metadata_list[["GG001AMY"]] <- res_AMY$metadata
-audit_plot_list[["GG001AMY"]]           <- res_AMY$audit_plot
-rm(res_AMY); gc(verbose = FALSE)
+audit_plot_list[["GG001AMY"]] <- res_AMY$audit_plot
+rm(res_AMY)
+gc(verbose = FALSE)
 ```
 
 ### 4d. Map Sample 4: `GG001TB`
@@ -546,8 +649,9 @@ rm(res_AMY); gc(verbose = FALSE)
 ```{r map_GG001TB, fig.width=20, fig.height=7}
 res_TB <- map_single_sample("GG001TB")
 transferred_metadata_list[["GG001TB"]] <- res_TB$metadata
-audit_plot_list[["GG001TB"]]           <- res_TB$audit_plot
-rm(res_TB); gc(verbose = FALSE)
+audit_plot_list[["GG001TB"]] <- res_TB$audit_plot
+rm(res_TB)
+gc(verbose = FALSE)
 ```
 
 ### 4e. Combine Transferred Labels Across All 4 Samples (Auto-Loads Cached Results if Needed)
@@ -587,8 +691,10 @@ saveRDS(
   all_transferred_df,
   file = file.path(output_dir, "All_Samples_Transferred_Labels_Metadata.rds")
 )
-cat("Saved combined transferred labels table to:",
-    file.path(output_dir, "All_Samples_Transferred_Labels_Metadata.csv"), "\n")
+cat(
+  "Saved combined transferred labels table to:",
+  file.path(output_dir, "All_Samples_Transferred_Labels_Metadata.csv"), "\n"
+)
 
 # Free the large public reference object before loading the RPCA-integrated cohort
 if (exists("reference")) {
@@ -609,8 +715,10 @@ We now import the RPCA-integrated Ganglioglioma Seurat object (`integrated_rds_p
 if (!exists("all_transferred_df")) {
   combined_rds <- file.path(output_dir, "All_Samples_Transferred_Labels_Metadata.rds")
   if (!file.exists(combined_rds)) {
-    stop("Combined transferred labels not found at: ", combined_rds,
-         "\nPlease run Chunks 4a-4e first.")
+    stop(
+      "Combined transferred labels not found at: ", combined_rds,
+      "\nPlease run Chunks 4a-4e first."
+    )
   }
   all_transferred_df <- readRDS(combined_rds)
 }
@@ -623,14 +731,18 @@ if (!exists("ref_palette")) {
 }
 
 if (!file.exists(integrated_rds_path)) {
-  stop("Integrated Seurat RDS not found at: ", integrated_rds_path,
-       "\nPlease update 'integrated_rds_path' in Chunk 1.")
+  stop(
+    "Integrated Seurat RDS not found at: ", integrated_rds_path,
+    "\nPlease update 'integrated_rds_path' in Chunk 1."
+  )
 }
 
 cat("Loading RPCA-integrated Ganglioglioma Seurat object...\n")
 integrated_obj <- readRDS(integrated_rds_path)
-cat("Loaded integrated object with", ncol(integrated_obj), "cells and reductions:",
-    paste(names(integrated_obj@reductions), collapse = ", "), "\n")
+cat(
+  "Loaded integrated object with", ncol(integrated_obj), "cells and reductions:",
+  paste(names(integrated_obj@reductions), collapse = ", "), "\n"
+)
 
 # Exact cell-ID matching between unintegrated samples and integrated object
 int_cells <- colnames(integrated_obj)
@@ -643,9 +755,11 @@ cat(sprintf(
 ))
 
 if (n_matched == 0) {
-  stop("0 cell IDs matched between the unintegrated samples and integrated_obj!\n",
-       "Example unintegrated cell IDs: ", paste(head(all_transferred_df$cell_id, 3), collapse = ", "), "\n",
-       "Example integrated cell IDs:   ", paste(head(int_cells, 3), collapse = ", "))
+  stop(
+    "0 cell IDs matched between the unintegrated samples and integrated_obj!\n",
+    "Example unintegrated cell IDs: ", paste(head(all_transferred_df$cell_id, 3), collapse = ", "), "\n",
+    "Example integrated cell IDs:   ", paste(head(int_cells, 3), collapse = ", ")
+  )
 }
 
 # Attach transferred metadata columns to integrated_obj@meta.data via exact cell IDs
@@ -688,12 +802,14 @@ print(table(
 # Resolve integrated UMAP reduction name (e.g., "umap.rpca" or "umap")
 int_umap_red <- resolve_umap_reduction(integrated_obj, preferred = integrated_umap_reduction)
 if (is.null(int_umap_red)) {
-  stop("No UMAP reduction found in integrated_obj! Available reductions: ",
-       paste(names(integrated_obj@reductions), collapse = ", "))
+  stop(
+    "No UMAP reduction found in integrated_obj! Available reductions: ",
+    paste(names(integrated_obj@reductions), collapse = ", ")
+  )
 }
 cat("Plotting integrated object on reduction:", int_umap_red, "\n")
 
-int_palette          <- c(ref_palette, "Unmatched" = "grey50")
+int_palette <- c(ref_palette, "Unmatched" = "grey50")
 int_palette_filtered <- c(ref_palette_filtered, "Unmatched" = "grey50")
 
 # Panel 1: Integrated UMAP colored by raw transferred predicted.celltype
@@ -738,8 +854,10 @@ p_int_samp <- DimPlot(
 
 p_int_4panel <- (p_int_pred | p_int_filt) / (p_int_score | p_int_samp) +
   plot_annotation(
-    title = paste0("RPCA-Integrated Ganglioglioma Cohort (n = ", ncol(integrated_obj),
-                   " cells) - Transferred Reference Labels"),
+    title = paste0(
+      "RPCA-Integrated Ganglioglioma Cohort (n = ", ncol(integrated_obj),
+      " cells) - Transferred Reference Labels"
+    ),
     theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 15))
   )
 
@@ -779,17 +897,22 @@ saveRDS(
 )
 
 out_int_rds <- file.path(output_dir, "integrated_ganglioglioma_with_transferred_labels.rds")
-tryCatch({
-  integrated_obj@commands <- list()
-  integrated_obj@tools    <- list()
-  saveRDS(integrated_obj, file = out_int_rds)
-  cat("Saved updated RPCA-integrated Seurat object to:\n  ", out_int_rds, "\n")
-}, error = function(e) {
-  message("Note: Full saveRDS(integrated_obj) hit Linux C-stack limit (", e$message, ").\n",
-          "To attach transferred labels in any future session, simply run:\n",
-          "  meta <- readRDS('", file.path(output_dir, "integrated_ganglioglioma_transferred_metadata.rds"), "')\n",
-          "  integrated_obj <- AddMetaData(integrated_obj, metadata = meta)")
-})
+tryCatch(
+  {
+    integrated_obj@commands <- list()
+    integrated_obj@tools <- list()
+    saveRDS(integrated_obj, file = out_int_rds)
+    cat("Saved updated RPCA-integrated Seurat object to:\n  ", out_int_rds, "\n")
+  },
+  error = function(e) {
+    message(
+      "Note: Full saveRDS(integrated_obj) hit Linux C-stack limit (", e$message, ").\n",
+      "To attach transferred labels in any future session, simply run:\n",
+      "  meta <- readRDS('", file.path(output_dir, "integrated_ganglioglioma_transferred_metadata.rds"), "')\n",
+      "  integrated_obj <- AddMetaData(integrated_obj, metadata = meta)"
+    )
+  }
+)
 ```
 
 ---
@@ -843,7 +966,7 @@ vln_audit_plots <- lapply(names(unintegrated_sample_paths), function(samp) {
     dplyr::arrange(med) %>%
     dplyr::pull(unintegrated_cluster)
   sub_df$unintegrated_cluster <- factor(sub_df$unintegrated_cluster, levels = cl_order)
-  
+
   ggplot(sub_df, aes(x = unintegrated_cluster, y = predicted.celltype.score, fill = unintegrated_cluster)) +
     geom_violin(scale = "width", trim = TRUE, alpha = 0.75) +
     geom_boxplot(width = 0.18, outlier.size = 0.3, fill = "white", alpha = 0.85) +
@@ -884,7 +1007,7 @@ bar_audit_plots <- lapply(names(unintegrated_sample_paths), function(samp) {
     dplyr::filter(source_sample_mapped == samp) %>%
     dplyr::arrange(dplyr::desc(pct_low_conf)) %>%
     dplyr::mutate(unintegrated_cluster = factor(unintegrated_cluster, levels = unintegrated_cluster))
-  
+
   ggplot(sub_aud, aes(x = unintegrated_cluster, y = pct_low_conf, fill = pct_low_conf)) +
     geom_col(color = "grey30", linewidth = 0.25) +
     geom_text(aes(label = sprintf("%.0f%%", pct_low_conf)), vjust = -0.35, size = 3) +

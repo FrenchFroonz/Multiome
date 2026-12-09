@@ -4,7 +4,19 @@ All notable changes, architectural updates, and code modifications for this repo
 
 ---
 
-## [Current - 2026-12-02]
+## [Current - 2026-12-09]
+### Changed
+- **Updated `05_Reference_Mapping_Label_Transfer.Rmd` for Wang et al. 2025 Reference:**
+  - Pointed `reference_rds_path` to `/data-pure/workspace/fdervis/Ganglioglioma/Wang_Reference/wang2025_slim.rds` and `ref_celltype_col` to `"type_updated"`, outputting to `./outputs/05_Reference_Mapping_Wang2025/` so previous Regal reference outputs remain intact.
+  - Added automatic detection of reference assay/normalization (`"SCT"` vs `"RNA"`/`"LogNormalize"`) and PCA/UMAP reduction names so `wang2025_slim.rds` maps cleanly out-of-the-box.
+- **Upgraded `04_ATAC_CNA_Inference.Rmd` to Joint 4-Sample Patient Cohort Analysis (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`):**
+  - Merges the 1 Mbp `AtaCNV` count matrices across all 4 samples (reusing cached `./outputs/test_<samp>/AtaCNV/input.rds` if already built) and attaches the refined transferred cell-type labels from Script `05`.
+  - Uses Adjacent Cortex (`GG001AC`) normal-lineage cells (`Microglia`/`Endothelial`/`Vascular`/`Oligodendrocytes`) as the patient-matched diploid baseline (`mode = "normal cells"`), holding out **Tumor-Resident Normal cells** (`TB`/`IF`/`AMY` Microglia/Endo/Oligo) as an independent negative control directly below Cortex Normal in the genome-wide `ComplexHeatmap`.
+  - Quantifies and plots regional putative tumor cell (`"tumor_cell"`) proportions across `AC -> IF -> AMY -> TB` and projects the joint 4-sample `AtaCNV` calls (6-panel + split-by-sample) onto the RPCA-integrated UMAP (`int_dynf_sct_rpca.Rds`).
+
+---
+
+## [2026-12-02]
 ### Added
 - **`05_Reference_Mapping_Label_Transfer.Rmd`**: Standalone R Markdown notebook implementing Seurat `SCTransform` reference mapping (`FindTransferAnchors` + `MapQuery`) iteratively across all 4 unintegrated Ganglioglioma samples (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`) against an annotated `SCTransform`-normalized public reference:
   - Validates the reference `"SCT"` assay, PCA, and `uwot` UMAP model (`return.model = TRUE`, recomputing only if missing).

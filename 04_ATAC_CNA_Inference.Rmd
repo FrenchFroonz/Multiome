@@ -1,5 +1,5 @@
 ---
-title: "Single-Cell ATAC Copy Number Alteration Inference Using AtaCNV (XiDsLab/AtaCNV)"
+title: "Joint 4-Sample Single-Cell ATAC Copy Number Alteration Inference Using AtaCNV (XiDsLab/AtaCNV)"
 author: "Ganglioglioma Multiome Pipeline"
 date: "`r Sys.Date()`"
 output: 
@@ -15,33 +15,24 @@ knitr::opts_chunk$set(
   echo = TRUE,
   warning = FALSE,
   message = TRUE,
-  fig.width = 14,
+  fig.width = 16,
   fig.height = 9
 )
 ```
 
-## Overview: Running `AtaCNV` (`XiDsLab/AtaCNV`) on Our Multiome Dataset
+## Overview: Joint 4-Sample `AtaCNV` Across Patient `GG001` (`AC`, `IF`, `AMY`, `TB`)
 
-This notebook implements single-cell ATAC Copy Number Variation/Alteration (CNV/CNA) detection directly using the **`AtaCNV`** R package ([`https://github.com/XiDsLab/AtaCNV`](https://github.com/XiDsLab/AtaCNV/tree/main), Wang et al., *Cell Reports Methods* 2024), strictly following the official package workflow in `README.md` and `tutorial.R`:
+Because all four spatial samples (`GG001AC` Adjacent/Access Cortex, `GG001IF` Interface, `GG001AMY` Amygdala, and `GG001TB` Tumor Bulk) originate from **the same patient (`GG001`)** and share the exact same germline genome, running **`AtaCNV`** ([`XiDsLab/AtaCNV`](https://github.com/XiDsLab/AtaCNV/tree/main)) jointly on the **merged 4-sample 1 Mbp count matrix** using the refined reference-transferred cell-type labels from Script `05` provides three major advantages over single-sample runs:
 
-1. **Input Matrix Generation (`count` & `cell_info`):**
-   - Imports our processed Multiome Seurat object (`<sample_id>_multiome_merged_with_chromvar.rds` or `<sample_id>_multiome_merged.rds`).
-   - Builds the **cell-by-bin** read count matrix (`count`, 3,102 1 Mbp bins across `hg38` defined in `AtaCNV`'s `bin_info_hg38` / `chr_length_hg38`, with column names formatted via `AtaCNV::bin2str()`) and the `cell_info` data frame (`cluster` and `cell_type` = `"normal"` vs. `"tumor"`).
-2. **Normalization Module (`AtaCNV::normalize` & `AtaCNV::plot_heatmap`):**
-   - Runs `AtaCNV::normalize()` (`dlm` Kalman smoothing + `edgeR::cpm` + normal baseline deconvolution + LOESS `gc_correction = TRUE`) and plots the pre-segmentation copy ratio heatmap via `AtaCNV::plot_heatmap()`.
-3. **Segmentation Module (`AtaCNV::calculate_CNV`, `AtaCNV::calculate_CNV_arm_level` & `AtaCNV::plot_heatmap`):**
-   - Runs multi-sample `BICseq2` joint segmentation via `AtaCNV::calculate_CNV()` (and chromosome-arm level calling via `AtaCNV::calculate_CNV_arm_level()`) and plots the segmented copy ratio heatmap via `AtaCNV::plot_heatmap()`.
-4. **CNV Burden Score & Copy State Inference (`AtaCNV::CNV_score` & `AtaCNV::estimate_cnv_state_cluster`):**
-   - Computes cluster CNV burden scores via `AtaCNV::CNV_score()`, infers discrete copy number states via `AtaCNV::estimate_cnv_state_cluster()`, and projects the `AtaCNV` results back onto the Seurat object's UMAP (`wnn.umap` / `umap`).
+1. **Patient-Matched Cortex Diploid Baseline (`GG001AC` Normal Lineages):** Uses non-neoplastic microenvironment cells from the Adjacent Cortex (`GG001AC` Microglia, Endothelial, Vascular, Mature Oligodendrocytes) as the shared diploid ($2N$) baseline inside `AtaCNV::normalize(mode = "normal cells")`.
+2. **Built-In Negative Control (Tumor-Resident Normal vs. Cortex Normal):** Because Tumor-resident normal cells (`TB`/`IF`/`AMY` Microglia, Endothelial, Oligodendrocytes) are held out from the Cortex baseline, they can be directly compared side-by-side against Cortex normal cells in the segmented heatmap — confirming there is no sample-level batch artifact between cortex and tumor bulk.
+3. **Unified Clonal Breakpoints & Regional Tumor Proportions (`AC` $\rightarrow$ `IF` $\rightarrow$ `AMY` $\rightarrow$ `TB`):** `MBICseq` segments all 4 samples onto identical chromosomal breakpoints, enabling direct quantification of the stepwise increase in putative neoplastic (`"tumor_cell"`) proportions from Adjacent Cortex (`GG001AC`) through Interface (`GG001IF`) to Tumor Bulk (`GG001TB`), and projecting those calls onto the **RPCA-integrated 4-sample UMAP**.
 
 ---
 
-## 1. Install & Load `AtaCNV` (`XiDsLab/AtaCNV`)
-
-If `AtaCNV` is not yet installed on the server, run the installation block below once in your R console (or let the chunk install it automatically):
+## 1. Install & Load `AtaCNV` (`XiDsLab/AtaCNV`) + Dependencies
 
 ```{r install_and_load_atacnv}
-# Install required CRAN / Bioconductor dependencies listed in XiDsLab/AtaCNV/DESCRIPTION
 cran_deps <- c("dlm", "irlba", "parallelDist", "circlize", "RColorBrewer", "devtools")
 missing_cran <- cran_deps[!vapply(cran_deps, requireNamespace, logical(1), quietly = TRUE)]
 if (length(missing_cran) > 0) {
@@ -54,7 +45,6 @@ if (length(missing_bioc) > 0) {
   BiocManager::install(missing_bioc, update = FALSE, ask = FALSE)
 }
 
-# Install XiDsLab/AtaCNV from GitHub if not already installed
 if (!requireNamespace("AtaCNV", quietly = TRUE)) {
   devtools::install_github("XiDsLab/AtaCNV", upgrade = "never")
 }
@@ -66,19 +56,25 @@ suppressPackageStartupMessages({
   library(BSgenome.Hsapiens.UCSC.hg38)
   library(Biostrings)
   library(GenomicRanges)
+  library(IRanges)
   library(Matrix)
   library(ComplexHeatmap)
+  library(circlize)
+  library(RColorBrewer)
   library(ggplot2)
   library(patchwork)
   library(dplyr)
+  library(tidyr)
+  library(scales)
 })
+
+if (requireNamespace("future", quietly = TRUE)) {
+  future::plan("sequential")
+}
+options(future.globals.maxSize = Inf)
 ```
 
-### Ensure `AtaCNV` `hg38` Reference Data & `MBICseq` Binary Permissions Are Ready
-
-In `XiDsLab/AtaCNV`:
-1. The bundled Linux binary `inst/BICseq2/MBICseq` is stored in Git without `+x` executable permissions (`-rw-r--r--`), so we set `Sys.chmod(..., "0755")` so `AtaCNV::calculate_CNV()` can invoke `MBICseq` cleanly.
-2. In `data/bin_info_hg38.rda`, the `gc` column used by `AtaCNV::normalize(..., genome = "hg38", gc_correction = TRUE)` is missing (unlike `bin_info_hg19.rda`). The helper below populates `bin_info_hg38$gc` from `BSgenome.Hsapiens.UCSC.hg38` inside the installed `AtaCNV` package `data/bin_info_hg38.rda` if missing.
+### Ensure `AtaCNV` `hg38` Reference Data (`gc`) & `MBICseq` Binary Permissions Are Ready
 
 ```{r prepare_atacnv_hg38}
 # 1. Ensure MBICseq Linux binary inside AtaCNV is executable (+x)
@@ -101,8 +97,6 @@ if (is.null(bin_info_hg38$gc)) {
   atgc <- rowSums(freq[, c("A", "C", "G", "T"), drop = FALSE])
   bin_info_hg38$gc <- ifelse(atgc > 0, (freq[, "G"] + freq[, "C"]) / atgc, 0.41)
   
-  # Save updated bin_info_hg38.rda into the installed AtaCNV package data directory
-  # and unregister it from Rdata.rds so utils::data("bin_info_hg38") loads the updated .rda
   pkg_data_dir <- system.file("data", package = "AtaCNV")
   if (nzchar(pkg_data_dir) && file.access(pkg_data_dir, 2) == 0) {
     pkg_rda_path <- file.path(pkg_data_dir, "bin_info_hg38.rda")
@@ -120,350 +114,398 @@ if (is.null(bin_info_hg38$gc)) {
 
 ---
 
-## 2. Configure Sample Paths & Load Processed Multiome Object
+## 2. Configure 4-Sample Cohort Paths, Refined Labels & Baseline Strategy
 
-```{r config_and_load}
-# 1. Sample Identifier
-sample_id <- "GG001AC"
+```{r config}
+# ==============================================================================
+# 1. Sample Order (Adjacent Cortex -> Interface -> Amygdala -> Tumor Bulk)
+# ==============================================================================
+sample_ids <- c("GG001AC", "GG001IF", "GG001AMY", "GG001TB")
+cortex_sample_id <- "GG001AC"
 
-# 2. Path to processed Multiome Seurat object (.rds)
-output_dir <- paste0("./outputs/test_", sample_id)
-chromvar_rds_path <- file.path(output_dir, paste0(sample_id, "_multiome_merged_with_chromvar.rds"))
-multiome_rds_path <- file.path(output_dir, paste0(sample_id, "_multiome_merged.rds"))
+# ==============================================================================
+# 2. Refined Transferred Labels from Script 05 (Wang 2025 preferred, Regal fallback)
+# ==============================================================================
+# Point to the output of 05_Reference_Mapping_Label_Transfer.Rmd:
+transferred_labels_rds_wang  <- "./outputs/05_Reference_Mapping_Wang2025/All_Samples_Transferred_Labels_Metadata.rds"
+transferred_labels_rds_regal <- "./outputs/05_Reference_Mapping/All_Samples_Transferred_Labels_Metadata.rds"
 
-# 3. Path to 10x ATAC fragments file (atac_fragments.tsv.gz)
-fragments_path <- paste0(
-  "/data-pure/sequencing/ngs/NGS2026_10893/HG38/count/cellranger/",
-  sample_id, "/atac_fragments.tsv.gz"
+transferred_labels_rds <- if (file.exists(transferred_labels_rds_wang)) {
+  transferred_labels_rds_wang
+} else {
+  transferred_labels_rds_regal
+}
+
+# Which column from Script 05 to use as the refined cell-type annotation:
+# Options: "predicted.celltype" or "predicted.celltype.filtered"
+refined_label_col <- "predicted.celltype"
+
+# ==============================================================================
+# 3. RPCA-Integrated 4-Sample Seurat Object (for projecting joint AtaCNV onto UMAP)
+# ==============================================================================
+integrated_rds_path <- "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data/int_dynf_sct_rpca.Rds"
+integrated_umap_reduction <- "umap.rpca"
+
+# ==============================================================================
+# 4. Per-Sample ATAC Inputs (Reuses Cached 1 Mbp input.rds if Already Built!)
+# ==============================================================================
+# If ./outputs/test_<samp>/AtaCNV/input.rds already exists, it is loaded in ~1 second.
+# Otherwise, the script builds it from the sample's multiome RDS + atac_fragments.tsv.gz.
+per_sample_output_dirs <- setNames(paste0("./outputs/test_", sample_ids), sample_ids)
+per_sample_fragments   <- setNames(
+  paste0("/data-pure/sequencing/ngs/NGS2026_10893/HG38/count/cellranger/", sample_ids, "/atac_fragments.tsv.gz"),
+  sample_ids
 )
 
-# 4. Output directory for AtaCNV files (must end with "/" as required by AtaCNV)
-cna_out_dir <- paste0(file.path(output_dir, "AtaCNV"), "/")
+# ==============================================================================
+# 5. Diploid Baseline & Heatmap Settings
+# ==============================================================================
+# Non-neoplastic brain microenvironment cell types (case-insensitive regex):
+# NOTE: Intentionally excludes OPCs / Astro / Neurons / RG since glial/neuronal
+# lineages can harbor somatic CNAs in Ganglioglioma.
+normal_celltype_patterns <- c(
+  "microglia", "^mg($|[_\\- ])", "micro-pvm", "macrophage", "immune",
+  "t cell", "nk cell", "b cell", "monocyte", "myeloid",
+  "endothelial", "^endo($|[_\\- ])", "pericyte", "vlmc", "vascular", "vasc",
+  "oligodendrocyte", "^oligo($|[_\\- ])"
+)
+
+# Baseline Strategy:
+# - "AC_normal_lineages" (Recommended): Uses ONLY Adjacent Cortex (GG001AC) normal-lineage
+#   cells (Microglia/Endo/Vasc/Oligo) as the AtaCNV diploid baseline, holding out Tumor-resident
+#   normal cells (TB/IF/AMY Microglia/Endo/Oligo) as an independent negative control!
+# - "all_samples_normal_lineages": Pools normal-lineage cells from all 4 samples as baseline.
+baseline_strategy <- "AC_normal_lineages"
+
+# Maximum cells shown in heatmaps (stratified evenly across biological groups for fast rendering;
+# ALL cells are always used for normalization, segmentation, burden scoring, and UMAPs!)
+max_heatmap_cells <- 4000
+
+# Joint 4-sample output directory (must end with "/" for AtaCNV)
+cna_out_dir <- "./outputs/04_AtaCNV_Merged_4Samples/"
 dir.create(cna_out_dir, showWarnings = FALSE, recursive = TRUE)
 
-# 5. Cell-type metadata column in multiome_obj ("ScType" or "Azimuth_cellType")
-preferred_celltype_col <- "ScType"
-
-# 6. Non-neoplastic cell types to label as "normal" in cell_info$cell_type
-normal_celltype_patterns <- c(
-  "microglia", "micro-pvm", "macrophage", "immune", "t cell", "nk cell", "b cell", "monocyte",
-  "endothelial", "endo", "pericyte", "vlmc", "vascular",
-  "oligodendrocyte", "oligo"
-)
-
-# 7. How to generate the 3,102-bin cell-by-bin count matrix:
-#   - use_atacnv_generate_input = FALSE (Recommended): Quantifies the exact 3,102 bins from
-#     AtaCNV's chr_length_hg38 / bin_info_hg38 via Signac::FeatureMatrix (takes ~30 seconds)
-#   - use_atacnv_generate_input = TRUE: Calls AtaCNV::generate_input() (pure-R line-by-line reader)
-use_atacnv_generate_input <- FALSE
-
-# Load Multiome Seurat object
-input_rds <- if (file.exists(chromvar_rds_path)) chromvar_rds_path else multiome_rds_path
-if (!file.exists(input_rds)) {
-  stop("Processed Multiome RDS file not found at: ", input_rds)
-}
-cat("Loading processed Multiome Seurat object from:", input_rds, "\n")
-multiome_obj <- readRDS(input_rds)
-cat("Loaded", ncol(multiome_obj), "cells.\n")
-
-# Verify or re-attach ATAC Fragment file
-DefaultAssay(multiome_obj) <- "ATAC"
-frag_list <- Fragments(multiome_obj[["ATAC"]])
-if (length(frag_list) == 0 || !file.exists(GetFragmentData(frag_list[[1]], slot = "path"))) {
-  Fragments(multiome_obj[["ATAC"]]) <- NULL
-  Fragments(multiome_obj[["ATAC"]]) <- CreateFragmentObject(
-    path  = fragments_path,
-    cells = colnames(multiome_obj),
-    validate.fragments = FALSE
-  )
-}
+cat("Samples (ordered):   ", paste(sample_ids, collapse = " -> "), "\n")
+cat("Refined labels RDS:  ", transferred_labels_rds, "\n")
+cat("Baseline strategy:   ", baseline_strategy, "\n")
+cat("Merged output dir:   ", cna_out_dir, "\n")
 ```
 
 ---
 
-## 3. Build `cell_info` & `count` Input Matrix (`tutorial.R` Setup)
+## 3. Load & Merge 1 Mbp ATAC Count Matrices Across All 4 Samples + Attach Refined Labels
 
-In [`tutorial.R`](https://github.com/XiDsLab/AtaCNV/blob/main/tutorial.R), `AtaCNV` expects two inputs:
-1. **`cell_info`:** A data frame indexed by cell barcodes containing:
-   - `cell_info$cluster`: Cell cluster / cell-type identity (`ScType` or `Azimuth_cellType`).
-   - `cell_info$cell_type`: `"normal"` for reference diploid cells vs. `"tumor"` for query/candidate tumor cells.
-2. **`count`:** A **cell-by-bin** matrix (`nrow = cells`, `ncol = 3102` 1 Mbp bins from `data("bin_info_hg38")`), where `rownames(count)` are cell barcodes and `colnames(count)` are formatted via `AtaCNV::bin2str(bin_info_hg38)` (`"chr1_0_1e+06"`, `"chr1_1e+06_2e+06"`, ...).
+For each sample (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`):
+1. Loads the cached 3,102-bin cell-by-bin `input.rds` from `./outputs/test_<samp>/AtaCNV/input.rds` (or builds it on-the-fly from `multiome_merged.rds` + `atac_fragments.tsv.gz` if not yet cached).
+2. Matches each sample's ATAC cell barcodes against the refined labels from Script `05` (`All_Samples_Transferred_Labels_Metadata.rds`), handling both exact barcode matches and sample-prefix harmonization cleanly.
+3. Merges all 4 matrices into a single `merged_count` matrix (`cells x 3,102 hg38 1 Mbp bins`) and constructs the joint `cell_info` metadata table with explicit **biological comparison groups**:
+   - `01_Cortex_Normal_Ref` (`GG001AC` Microglia / Endothelial / Vascular / Oligodendrocytes)
+   - `02_TumorResident_Normal` (`GG001IF` / `GG001AMY` / `GG001TB` Microglia / Endothelial / Vascular / Oligodendrocytes)
+   - `03_GG001AC_Query` (Cortex non-reference lineages: Neurons, Astrocytes, OPCs, etc.)
+   - `04_GG001IF_Query` (Interface query cells)
+   - `05_GG001AMY_Query` (Amygdala query cells)
+   - `06_GG001TB_Query` (Tumor Bulk query cells)
 
-```{r build_cell_info_and_count}
-# 1. Construct cell_info matching tutorial.R
-candidate_cols <- unique(c(preferred_celltype_col, "ScType", "Azimuth_cellType", "seurat_clusters"))
-celltype_col <- intersect(candidate_cols, colnames(multiome_obj@meta.data))[1]
-
-cluster_vec <- as.character(multiome_obj@meta.data[[celltype_col]])
-cluster_vec[is.na(cluster_vec) | cluster_vec == ""] <- "Unannotated"
-
-azimuth_vec <- if ("Azimuth_cellType" %in% colnames(multiome_obj@meta.data)) {
-  as.character(multiome_obj$Azimuth_cellType)
-} else {
-  rep("", ncol(multiome_obj))
-}
-
-pattern_regex <- paste(normal_celltype_patterns, collapse = "|")
-is_normal <- grepl(pattern_regex, tolower(cluster_vec)) | grepl(pattern_regex, tolower(azimuth_vec))
-
-cell_info <- data.frame(
-  cluster   = cluster_vec,
-  cell_type = ifelse(is_normal, "normal", "tumor"),
-  row.names = colnames(multiome_obj),
-  stringsAsFactors = FALSE
-)
-
-cat("Summary of cell_info (matching XiDsLab/AtaCNV/tutorial.R):\n")
-print(table(Cluster = cell_info$cluster, Type = cell_info$cell_type))
-saveRDS(cell_info, file = paste0(cna_out_dir, "cell_info.rds"))
-
-# 2. Construct or load the 3,102-column cell-by-bin count matrix for hg38
-count_rds_path <- paste0(cna_out_dir, "input.rds")
+```{r load_and_merge_4samples}
 data("bin_info_hg38", package = "AtaCNV")
+expected_bin_names <- AtaCNV::bin2str(bin_info_hg38)
 
-if (file.exists(count_rds_path)) {
-  cat("Loading cached AtaCNV input count matrix from:", count_rds_path, "\n")
-  count <- readRDS(count_rds_path)
-} else if (isTRUE(use_atacnv_generate_input)) {
-  cat("Running AtaCNV::generate_input() on fragment file...\n")
-  AtaCNV::generate_input(
-    fragment_file = fragments_path,
-    cell_barcodes = rownames(cell_info),
-    genome        = "hg38",
-    output_dir    = cna_out_dir
-  )
-  count <- readRDS(count_rds_path)
-} else {
-  cat("Quantifying fragments across AtaCNV's 3,102 hg38 1 Mbp bins (bin_info_hg38)...\n")
-  atacnv_bins_gr <- GenomicRanges::GRanges(
-    seqnames = bin_info_hg38$chr,
-    ranges   = IRanges::IRanges(start = bin_info_hg38$start + 1, end = bin_info_hg38$end)
-  )
-  bin_feature_mat <- Signac::FeatureMatrix(
-    fragments = Fragments(multiome_obj[["ATAC"]]),
-    features  = atacnv_bins_gr,
-    cells     = rownames(cell_info),
-    verbose   = TRUE
-  )
-  # Transpose to cell-by-bin (rows = cells, cols = 3,102 bins) as required by AtaCNV
-  count <- t(as.matrix(bin_feature_mat[, rownames(cell_info), drop = FALSE]))
-  
-  # Format column names using AtaCNV::bin2str(bin_info_hg38)
-  colnames(count) <- AtaCNV::bin2str(bin_info_hg38)
-  rownames(count) <- rownames(cell_info)
-  saveRDS(count, file = count_rds_path)
-  cat("Saved cell-by-bin count matrix (", nrow(count), "x", ncol(count), ") to:", count_rds_path, "\n")
+# 1. Load refined transferred labels from Script 05
+if (!file.exists(transferred_labels_rds)) {
+  stop("Refined transferred labels RDS not found at:\n  ", transferred_labels_rds,
+       "\nPlease run 05_Reference_Mapping_Label_Transfer.Rmd first (or update 'transferred_labels_rds' in Chunk 2).")
+}
+labels_df <- readRDS(transferred_labels_rds)
+cat("Loaded Script 05 transferred labels for", nrow(labels_df), "cells across samples:\n")
+print(table(Sample = labels_df$source_sample_mapped))
+
+# Helper to strip sample prefixes (e.g., "GG001AC_AAAC..." -> "AAAC...") for robust matching
+strip_prefix <- function(bc, samp) {
+  sub(paste0("^", samp, "[_\\-#:]"), "", bc)
 }
 
-# Ensure column names are formatted with AtaCNV::bin2str(bin_info_hg38)
-colnames(count) <- AtaCNV::bin2str(bin_info_hg38)
-cat("count matrix dimensions (cells x bins):", dim(count)[1], "x", dim(count)[2], "\n")
-```
+# 2. Load (or build) each sample's 1 Mbp bin count matrix and match to refined labels
+count_list    <- list()
+meta_list     <- list()
 
----
-
-## 4. Module 1: `AtaCNV::normalize()` & Pre-Segmentation `AtaCNV::plot_heatmap()`
-
-Following [`tutorial.R`](https://github.com/XiDsLab/AtaCNV/blob/main/tutorial.R#L18-L46):
-- If `cell_info$cell_type == "normal"` contains at least 20 reference normal cells, we run **Option 2 (`mode = "normal cells"`)**.
-- Otherwise, we run **Option 3/4 (`mode = "all cells"` / `mode = "none"`)** with `cell_cluster = cell_info$cluster`.
-- We then call **`AtaCNV::plot_heatmap()`** to visualize `norm_re$copy_ratio`.
-
-```{r atacnv_normalize}
-norm_rds_path <- paste0(cna_out_dir, "norm_re.rds")
-
-n_normal <- sum(cell_info$cell_type == "normal")
-norm_mode <- if (n_normal >= 20) "normal cells" else "all cells"
-cat(sprintf("Running AtaCNV::normalize() with genome = 'hg38', mode = '%s' (n_normal = %d)...\n",
-            norm_mode, n_normal))
-
-norm_re <- AtaCNV::normalize(
-  count         = count,
-  genome        = "hg38",
-  mode          = norm_mode,
-  normal_cells  = if (norm_mode == "normal cells") (cell_info$cell_type == "normal") else "none",
-  cell_cluster  = cell_info$cluster,
-  gc_correction = TRUE,
-  output_dir    = cna_out_dir,
-  output_name   = "norm_re.rds"
-)
-
-# Match retained cells (f2 filter inside AtaCNV::normalize)
-kept_cells <- rownames(norm_re$copy_ratio)
-cell_info_kept <- cell_info[kept_cells, , drop = FALSE]
-
-# Visualize copy ratio after normalization using AtaCNV::plot_heatmap()
-cat("Running AtaCNV::plot_heatmap() on normalized copy ratios...\n")
-AtaCNV::plot_heatmap(
-  copy_ratio      = norm_re$copy_ratio,
-  cell_cluster    = cell_info_kept$cluster,
-  cell_annotation = cell_info_kept$cell_type,
-  output_dir      = cna_out_dir,
-  output_name     = paste0(sample_id, "_copy_ratio_norm.png")
-)
-AtaCNV::plot_heatmap(
-  copy_ratio      = norm_re$copy_ratio,
-  cell_cluster    = cell_info_kept$cluster,
-  cell_annotation = cell_info_kept$cell_type,
-  output_dir      = cna_out_dir,
-  output_name     = paste0(sample_id, "_copy_ratio_norm.pdf")
-)
-
-knitr::include_graphics(paste0(cna_out_dir, sample_id, "_copy_ratio_norm.png"))
-```
-
----
-
-## 5. Module 2: `AtaCNV::calculate_CNV()` Segmentation & Post-Segmentation `AtaCNV::plot_heatmap()`
-
-Following [`tutorial.R`](https://github.com/XiDsLab/AtaCNV/blob/main/tutorial.R#L48-L58) and `README.md`:
-- We run **`AtaCNV::calculate_CNV()`** (which uses `MBICseq` to jointly segment all cells and returns `list(copy_ratio = CNV, bkp = bkp, CNV_seg = CNV_re)`).
-- *(Note: If the precompiled `MBICseq` binary in `AtaCNV` is incompatible with the cluster's glibc/CPU architecture, we automatically fall back to `AtaCNV::calculate_CNV_arm_level()`).*
-- We then call **`AtaCNV::plot_heatmap()`** on `CNV_re$copy_ratio`.
-
-```{r atacnv_segmentation}
-cat("Running AtaCNV::calculate_CNV() for multi-sample BIC-seq segmentation...\n")
-
-# Use downsample = 1000 as recommended in ?AtaCNV::calculate_CNV if > 1500 cells
-ds_val <- if (nrow(norm_re$norm_count) > 1500) 1000 else 0
-
-CNV_re <- tryCatch({
-  AtaCNV::calculate_CNV(
-    norm_count  = norm_re$norm_count,
-    baseline    = norm_re$baseline,
-    lambda      = 5,
-    downsample  = ds_val,
-    output_dir  = cna_out_dir,
-    output_name = "CNV_re.rds"
-  )
-}, error = function(e) {
-  message("Note: MBICseq binary execution failed (", e$message,
-          "); running AtaCNV::calculate_CNV_arm_level() instead...")
-  AtaCNV::calculate_CNV_arm_level(
-    norm_count  = norm_re$norm_count,
-    baseline    = if (is.matrix(norm_re$baseline)) colMeans(norm_re$baseline) else norm_re$baseline,
-    genome      = "hg38",
-    output_dir  = cna_out_dir,
-    output_name = "CNV_re.rds"
-  )
-})
-
-# Visualize copy ratio after segmentation using AtaCNV::plot_heatmap()
-cat("Running AtaCNV::plot_heatmap() on segmented copy ratios (CNV_re$copy_ratio)...\n")
-AtaCNV::plot_heatmap(
-  copy_ratio      = CNV_re$copy_ratio,
-  cell_cluster    = cell_info_kept$cluster,
-  cell_annotation = cell_info_kept$cell_type,
-  output_dir      = cna_out_dir,
-  output_name     = paste0(sample_id, "_CNV_segmented.png")
-)
-AtaCNV::plot_heatmap(
-  copy_ratio      = CNV_re$copy_ratio,
-  cell_cluster    = cell_info_kept$cluster,
-  cell_annotation = cell_info_kept$cell_type,
-  output_dir      = cna_out_dir,
-  output_name     = paste0(sample_id, "_CNV_segmented.pdf")
-)
-
-knitr::include_graphics(paste0(cna_out_dir, sample_id, "_CNV_segmented.png"))
-```
-
----
-
-## 6. Module 3: Cluster CNV Burden Score (`AtaCNV::CNV_score`) & Discrete State Inference (`AtaCNV::estimate_cnv_state_cluster`)
-
-1. **`AtaCNV::CNV_score()`:** Computes the cluster-level CNV burden score defined in `R/downstream.R`. *(Note: `AtaCNV::CNV_score` internally references `colnames(CNV)` on line 16 of `downstream.R`, so we assign `CNV <- CNV_re$copy_ratio` first).*
-2. **`AtaCNV::estimate_cnv_state_cluster()`:** Infers discrete copy number states (`0.5` = loss, `1.0` = neutral, `1.5` = gain) if `simATAC` (`bowang-lab/simATAC`) is installed.
-
-```{r atacnv_cnv_score_and_states}
-# 1. Calculate cluster-level CNV burden scores using AtaCNV::CNV_score()
-CNV <- CNV_re$copy_ratio
-cluster_cnv_scores <- AtaCNV::CNV_score(
-  copy_ratio = CNV_re$copy_ratio,
-  cluster    = cell_info_kept$cluster,
-  delXY      = TRUE
-)
-names(cluster_cnv_scores) <- kept_cells
-
-# Also compute per-cell CNV burden (mean squared deviation from 1.0 across autosomal bins)
-bins_seg <- AtaCNV::str2bin(colnames(CNV_re$copy_ratio))
-autosomal_mask <- !(bins_seg$chr %in% c("chrX", "chrY"))
-cell_cnv_burden <- rowMeans((CNV_re$copy_ratio[, autosomal_mask, drop = FALSE] - 1)^2, na.rm = TRUE)
-
-# 2. Optional: Discrete copy state inference via AtaCNV::estimate_cnv_state_cluster()
-# Requires bowang-lab/simATAC and bin_info_hg38$map > 500000
-if (requireNamespace("simATAC", quietly = TRUE) && sum(cell_info_kept$cell_type == "normal") > 5) {
-  cat("Running AtaCNV::estimate_cnv_state_cluster()...\n")
-  # Label normal cells as "normal" and tumor cells by their cluster
-  state_label <- ifelse(cell_info_kept$cell_type == "normal", "normal", cell_info_kept$cluster)
-  CN_state <- tryCatch({
-    AtaCNV::estimate_cnv_state_cluster(
-      count      = count[kept_cells, , drop = FALSE],
-      genome     = "hg38",
-      copy_ratio = norm_re$copy_ratio,
-      bkp        = CNV_re$bkp,
-      label      = state_label
+for (samp in sample_ids) {
+  cat("\n--- Loading sample:", samp, "---\n")
+  samp_dir       <- per_sample_output_dirs[[samp]]
+  cached_in_rds  <- file.path(samp_dir, "AtaCNV", "input.rds")
+  
+  if (file.exists(cached_in_rds)) {
+    cat("  Reusing cached 1 Mbp count matrix:", cached_in_rds, "\n")
+    mat_s <- readRDS(cached_in_rds)
+  } else {
+    cat("  Cached input.rds not found; building 1 Mbp count matrix from Multiome RDS + fragments...\n")
+    cand_rds <- c(
+      file.path(samp_dir, paste0(samp, "_multiome_merged_with_AtaCNV.rds")),
+      file.path(samp_dir, paste0(samp, "_multiome_merged_with_chromvar.rds")),
+      file.path(samp_dir, paste0(samp, "_multiome_merged.rds"))
     )
-  }, error = function(e) {
-    message("Note: estimate_cnv_state_cluster skipped (", e$message, ")")
-    NULL
-  })
-  if (!is.null(CN_state)) {
-    saveRDS(CN_state, file = paste0(cna_out_dir, "CN_state.rds"))
+    rds_hit <- cand_rds[file.exists(cand_rds)][1]
+    if (is.na(rds_hit)) {
+      stop("Neither cached input.rds nor Multiome RDS found for sample: ", samp)
+    }
+    obj_s <- readRDS(rds_hit)
+    DefaultAssay(obj_s) <- "ATAC"
+    frag_list <- Fragments(obj_s[["ATAC"]])
+    if (length(frag_list) == 0 || !file.exists(GetFragmentData(frag_list[[1]], slot = "path"))) {
+      Fragments(obj_s[["ATAC"]]) <- NULL
+      Fragments(obj_s[["ATAC"]]) <- CreateFragmentObject(
+        path  = per_sample_fragments[[samp]],
+        cells = colnames(obj_s),
+        validate.fragments = FALSE
+      )
+    }
+    atacnv_bins_gr <- GenomicRanges::GRanges(
+      seqnames = bin_info_hg38$chr,
+      ranges   = IRanges::IRanges(start = bin_info_hg38$start + 1, end = bin_info_hg38$end)
+    )
+    fm <- Signac::FeatureMatrix(
+      fragments = Fragments(obj_s[["ATAC"]]),
+      features  = atacnv_bins_gr,
+      cells     = colnames(obj_s),
+      verbose   = FALSE
+    )
+    mat_s <- t(as.matrix(fm[, colnames(obj_s), drop = FALSE]))
+    colnames(mat_s) <- expected_bin_names
+    rownames(mat_s) <- colnames(obj_s)
+    dir.create(file.path(samp_dir, "AtaCNV"), showWarnings = FALSE, recursive = TRUE)
+    saveRDS(mat_s, file = cached_in_rds)
+    rm(obj_s, fm); gc(verbose = FALSE)
+  }
+  
+  # Standardize column names to AtaCNV's 3,102 hg38 bins
+  if (ncol(mat_s) != length(expected_bin_names)) {
+    stop("Sample ", samp, " count matrix has ", ncol(mat_s), " columns, expected ", length(expected_bin_names))
+  }
+  colnames(mat_s) <- expected_bin_names
+  
+  # Match barcodes to Script 05 transferred labels for this sample
+  sub_lab <- labels_df %>% dplyr::filter(source_sample_mapped == samp)
+  atac_bc <- rownames(mat_s)
+  
+  # Try exact match first; if <50% match, match on prefix-stripped barcodes
+  m_idx <- match(atac_bc, sub_lab$cell_id)
+  if (mean(!is.na(m_idx)) < 0.50 && nrow(sub_lab) > 0) {
+    m_idx <- match(strip_prefix(atac_bc, samp), strip_prefix(sub_lab$cell_id, samp))
+  }
+  
+  n_matched <- sum(!is.na(m_idx))
+  cat(sprintf("  Cells in ATAC matrix: %d | Matched to Script 05 labels: %d (%.1f%%)\n",
+              nrow(mat_s), n_matched, 100 * n_matched / nrow(mat_s)))
+  
+  # Retain cells with valid matched labels (or keep all, marking unmatched as "Unannotated")
+  matched_celltype <- rep("Unannotated", nrow(mat_s))
+  matched_score    <- rep(NA_real_, nrow(mat_s))
+  matched_lowconf  <- rep("Unannotated", nrow(mat_s))
+  matched_rna_id   <- atac_bc
+  
+  ok <- !is.na(m_idx)
+  matched_celltype[ok] <- as.character(sub_lab[[refined_label_col]][m_idx[ok]])
+  matched_score[ok]    <- as.numeric(sub_lab$predicted.celltype.score[m_idx[ok]])
+  matched_lowconf[ok]  <- as.character(sub_lab$low_confidence_flag[m_idx[ok]])
+  matched_rna_id[ok]   <- as.character(sub_lab$cell_id[m_idx[ok]])
+  
+  # Build guaranteed-unique merged row ID (using RNA/integrated cell_id if already unique across samples)
+  merged_id <- matched_rna_id
+  
+  meta_s <- data.frame(
+    merged_cell_id    = merged_id,
+    atac_barcode      = atac_bc,
+    rna_cell_id       = matched_rna_id,
+    sample            = samp,
+    refined_celltype  = matched_celltype,
+    mapping_score     = matched_score,
+    low_conf_flag     = matched_lowconf,
+    stringsAsFactors  = FALSE
+  )
+  
+  rownames(mat_s) <- merged_id
+  count_list[[samp]] <- mat_s
+  meta_list[[samp]]  <- meta_s
+}
+
+# 3. Row-bind all 4 sample matrices into one unified 4-sample patient matrix
+merged_meta  <- dplyr::bind_rows(meta_list)
+merged_count <- do.call(rbind, count_list)
+
+# If any cell_id was duplicated across samples (unprefixed raw barcodes), add "<sample>_" prefix cleanly
+if (any(duplicated(merged_meta$merged_cell_id))) {
+  cat("Adding sample prefix to merged_cell_id to guarantee uniqueness across all 4 samples...\n")
+  merged_meta$merged_cell_id <- paste0(merged_meta$sample, "_", merged_meta$atac_barcode)
+  rownames(merged_count)     <- merged_meta$merged_cell_id
+}
+rownames(merged_meta) <- merged_meta$merged_cell_id
+rm(count_list, meta_list); gc(verbose = FALSE)
+
+# 4. Classify Normal-Lineage Microenvironment Cells vs Query Cells Across Regions
+pattern_regex <- paste(normal_celltype_patterns, collapse = "|")
+is_normal_lineage <- grepl(pattern_regex, tolower(merged_meta$refined_celltype)) &
+                     !grepl("\\bopc\\b", tolower(merged_meta$refined_celltype))
+
+merged_meta$sample <- factor(merged_meta$sample, levels = sample_ids)
+merged_meta$is_normal_lineage <- is_normal_lineage
+
+# Define the 6 biological comparison groups (separating Cortex Normal from Tumor-Resident Normal!)
+merged_meta$bio_group <- dplyr::case_when(
+  merged_meta$sample == cortex_sample_id & is_normal_lineage ~ "01_Cortex_Normal_Ref",
+  merged_meta$sample != cortex_sample_id & is_normal_lineage ~ "02_TumorResident_Normal",
+  merged_meta$sample == "GG001AC"                            ~ "03_GG001AC_Query",
+  merged_meta$sample == "GG001IF"                            ~ "04_GG001IF_Query",
+  merged_meta$sample == "GG001AMY"                           ~ "05_GG001AMY_Query",
+  merged_meta$sample == "GG001TB"                            ~ "06_GG001TB_Query",
+  TRUE                                                       ~ paste0(merged_meta$sample, "_Query")
+)
+merged_meta$bio_group <- factor(
+  merged_meta$bio_group,
+  levels = c(
+    "01_Cortex_Normal_Ref",
+    "02_TumorResident_Normal",
+    "03_GG001AC_Query",
+    "04_GG001IF_Query",
+    "05_GG001AMY_Query",
+    "06_GG001TB_Query"
+  )
+)
+
+# Select diploid baseline cells for AtaCNV::normalize()
+if (baseline_strategy == "AC_normal_lineages") {
+  is_baseline_normal <- (merged_meta$sample == cortex_sample_id) & is_normal_lineage
+  if (sum(is_baseline_normal) < 50) {
+    warning("Fewer than 50 normal-lineage cells in ", cortex_sample_id,
+            "; expanding diploid baseline to normal-lineage cells across all 4 samples.")
+    is_baseline_normal <- is_normal_lineage
   }
 } else {
-  cat("Skipping optional AtaCNV::estimate_cnv_state_cluster() (requires 'bowang-lab/simATAC').\n")
+  is_baseline_normal <- is_normal_lineage
 }
+
+# Build AtaCNV cell_info matching XiDsLab/AtaCNV/tutorial.R
+# cluster = sample + refined_celltype so AtaCNV::CNV_score evaluates each region x cell type
+cell_info <- data.frame(
+  cluster           = paste0(merged_meta$sample, "__", merged_meta$refined_celltype),
+  bio_group         = as.character(merged_meta$bio_group),
+  sample            = as.character(merged_meta$sample),
+  refined_celltype  = merged_meta$refined_celltype,
+  is_normal_lineage = is_normal_lineage,
+  cell_type         = ifelse(is_baseline_normal, "normal", "tumor"),
+  row.names         = rownames(merged_meta),
+  stringsAsFactors  = FALSE
+)
+
+cat("\n====================================================================\n")
+cat("MERGED 4-SAMPLE PATIENT MATRIX SUMMARY\n")
+cat("====================================================================\n")
+cat("Dimensions (cells x 1 Mbp bins):", nrow(merged_count), "x", ncol(merged_count), "\n")
+cat("Diploid Baseline Reference Cells:", sum(cell_info$cell_type == "normal"),
+    sprintf("(strategy: %s)\n\n", baseline_strategy))
+print(table(Bio_Group = merged_meta$bio_group, Sample = merged_meta$sample))
+
+cat("\nNormal-Lineage Cell Types Identified (Cortex Ref vs Tumor-Resident Normal):\n")
+print(table(
+  Refined_CellType = merged_meta$refined_celltype[is_normal_lineage],
+  Sample           = merged_meta$sample[is_normal_lineage]
+))
+
+saveRDS(cell_info, file = paste0(cna_out_dir, "merged_cell_info.rds"))
+saveRDS(merged_meta, file = paste0(cna_out_dir, "merged_meta.rds"))
 ```
 
 ---
 
-## 7. Identify Mutated Tumoral Cells (`"tumor_cell"`), Clonal Subtypes & Plot on UMAP
+## 4. Module 1: Joint 4-Sample `AtaCNV::normalize()`
 
-### Optional Quick-Reload Chunk (Run Standalone Without Re-Running Chunks 1–6)
+We run **`AtaCNV::normalize()`** once across all 4 merged samples simultaneously (`genome = "hg38"`, `mode = "normal cells"`, `gc_correction = TRUE`), normalizing every single cell from `GG001AC`, `GG001IF`, `GG001AMY`, and `GG001TB` against the exact same patient-matched diploid baseline.
 
-If you already ran `AtaCNV` earlier and only want to re-run **Chunk 7** (`attach_to_seurat_and_plot`) in a fresh R session, run this chunk first to reload `multiome_obj`, `cell_info.rds`, and `CNV_re.rds` from disk (`eval=FALSE` during full knit):
+```{r atacnv_normalize_merged}
+norm_rds_path <- paste0(cna_out_dir, "merged_norm_re.rds")
 
-```{r reload_saved_atacnv_for_chunk7, eval=FALSE}
-library(Seurat)
-library(Signac)
-library(AtaCNV)
-library(ggplot2)
-library(patchwork)
-
-# Configure sample ID and paths
-sample_id   <- "GG001AC"  # Change if running on another sample (e.g., "GG001TB", "GG001IF", "GG001AMY")
-output_dir  <- paste0("./outputs/test_", sample_id)
-cna_out_dir <- paste0(file.path(output_dir, "AtaCNV"), "/")
-preferred_celltype_col <- "ScType"
-
-# Load saved Multiome Seurat object, cell_info.rds, and CNV_re.rds
-atacnv_rds   <- file.path(output_dir, paste0(sample_id, "_multiome_merged_with_AtaCNV.rds"))
-chromvar_rds <- file.path(output_dir, paste0(sample_id, "_multiome_merged_with_chromvar.rds"))
-base_rds     <- file.path(output_dir, paste0(sample_id, "_multiome_merged.rds"))
-
-input_rds <- if (file.exists(atacnv_rds)) {
-  atacnv_rds
-} else if (file.exists(chromvar_rds)) {
-  chromvar_rds
+if (file.exists(norm_rds_path)) {
+  cat("Loading cached joint 4-sample norm_re from:", norm_rds_path, "\n")
+  norm_re <- readRDS(norm_rds_path)
 } else {
-  base_rds
+  n_norm <- sum(cell_info$cell_type == "normal")
+  norm_mode <- if (n_norm >= 30) "normal cells" else "all cells"
+  cat(sprintf("Running joint 4-sample AtaCNV::normalize() (n_cells = %d, mode = '%s', n_baseline = %d)...\n",
+              nrow(merged_count), norm_mode, n_norm))
+  
+  norm_re <- AtaCNV::normalize(
+    count         = merged_count,
+    genome        = "hg38",
+    mode          = norm_mode,
+    normal_cells  = if (norm_mode == "normal cells") (cell_info$cell_type == "normal") else "none",
+    cell_cluster  = cell_info$bio_group,
+    gc_correction = TRUE,
+    output_dir    = cna_out_dir,
+    output_name   = "merged_norm_re.rds"
+  )
 }
 
-cat("Loading Seurat object from:", input_rds, "\n")
-multiome_obj <- readRDS(input_rds)
+kept_cells     <- rownames(norm_re$copy_ratio)
+cell_info_kept <- cell_info[kept_cells, , drop = FALSE]
+meta_kept      <- merged_meta[kept_cells, , drop = FALSE]
+cat("Cells retained after AtaCNV::normalize() filtering:", length(kept_cells), "/", nrow(merged_count), "\n")
+```
 
-cat("Loading saved cell_info.rds and CNV_re.rds from:", cna_out_dir, "\n")
-cell_info <- readRDS(paste0(cna_out_dir, "cell_info.rds"))
-CNV_re    <- readRDS(paste0(cna_out_dir, "CNV_re.rds"))
+---
 
-# Reconstruct intermediate variables needed by Chunk 7
-candidate_cols <- unique(c(preferred_celltype_col, "ScType", "Azimuth_cellType", "seurat_clusters"))
-celltype_col   <- intersect(candidate_cols, colnames(multiome_obj@meta.data))[1]
+## 5. Module 2: Joint 4-Sample `AtaCNV::calculate_CNV()` (`MBICseq` Segmentation)
 
+We run **`AtaCNV::calculate_CNV()`** jointly across all 4 samples (`downsample = 1000` for fast multi-sample `MBICseq` breakpoint discovery, then computing segmented copy ratios across **100% of cells** on those exact shared breakpoints).
+
+```{r atacnv_segment_merged}
+cnv_rds_path <- paste0(cna_out_dir, "merged_CNV_re.rds")
+
+if (file.exists(cnv_rds_path)) {
+  cat("Loading cached joint 4-sample CNV_re from:", cnv_rds_path, "\n")
+  CNV_re <- readRDS(cnv_rds_path)
+} else {
+  ds_val <- if (nrow(norm_re$norm_count) > 1500) 1000 else 0
+  cat(sprintf("Running joint 4-sample AtaCNV::calculate_CNV() (downsample = %d for MBICseq breakpoints)...\n",
+              ds_val))
+  
+  CNV_re <- tryCatch({
+    AtaCNV::calculate_CNV(
+      norm_count  = norm_re$norm_count,
+      baseline    = norm_re$baseline,
+      lambda      = 5,
+      downsample  = ds_val,
+      output_dir  = cna_out_dir,
+      output_name = "merged_CNV_re.rds"
+    )
+  }, error = function(e) {
+    message("Note: MBICseq binary execution failed (", e$message,
+            "); running AtaCNV::calculate_CNV_arm_level() instead...")
+    AtaCNV::calculate_CNV_arm_level(
+      norm_count  = norm_re$norm_count,
+      baseline    = if (is.matrix(norm_re$baseline)) colMeans(norm_re$baseline) else norm_re$baseline,
+      genome      = "hg38",
+      output_dir  = cna_out_dir,
+      output_name = "merged_CNV_re.rds"
+    )
+  })
+}
+
+# Re-align kept_cells to CNV_re$copy_ratio
 kept_cells     <- rownames(CNV_re$copy_ratio)
 cell_info_kept <- cell_info[kept_cells, , drop = FALSE]
+meta_kept      <- merged_meta[kept_cells, , drop = FALSE]
+```
 
+---
+
+## 6. Module 3: Compute CNV Burdens, Call `"tumor_cell"` vs `"normal_cell"`, & Compare Regional Proportions
+
+Using the joint segmented autosomal copy ratios (`CNV_re$copy_ratio`, `chr1`–`chr22`):
+1. Computes **`AtaCNV::CNV_score()`** per `(Sample x Refined_CellType)` and per `bio_group`.
+2. Computes single-cell autosomal CNV burden (`cell_cnv_burden` = mean squared deviation from `1.0`).
+3. Sets the empirical diploid threshold (`burden_cutoff`) at the **95th percentile of `01_Cortex_Normal_Ref` (`GG001AC` normal-lineage cells)**.
+4. Classifies every cell across all 4 samples (including evaluating **Tumor-Resident Normal cells** independently as a negative control!) and quantifies the **exact percentage of `"tumor_cell"` in `GG001AC`, `GG001IF`, `GG001AMY`, and `GG001TB`**.
+
+```{r score_and_compare_regions, fig.width=16, fig.height=10}
+# 1. Cluster-level CNV burden using AtaCNV::CNV_score()
 CNV <- CNV_re$copy_ratio
 cluster_cnv_scores <- AtaCNV::CNV_score(
   copy_ratio = CNV_re$copy_ratio,
@@ -472,136 +514,458 @@ cluster_cnv_scores <- AtaCNV::CNV_score(
 )
 names(cluster_cnv_scores) <- kept_cells
 
+# 2. Single-cell autosomal CNV burden (chr1-chr22)
 bins_seg        <- AtaCNV::str2bin(colnames(CNV_re$copy_ratio))
 autosomal_mask  <- !(bins_seg$chr %in% c("chrX", "chrY"))
 cell_cnv_burden <- rowMeans((CNV_re$copy_ratio[, autosomal_mask, drop = FALSE] - 1)^2, na.rm = TRUE)
-```
 
-Using the segmented copy ratio matrix (`CNV_re$copy_ratio`), we classify which cells are genuinely mutated **`"tumor_cell"`** vs. diploid **`"normal_cell"`** and resolve their clonal subtypes:
-1. **Empirical Healthy Reference Cutoff (`burden_cutoff`):** We compute the $95\text{th}$ percentile of single-cell CNV burden (`cell_cnv_burden`) across the healthy reference cells (`cell_info_kept$cell_type == "normal"`).
-2. **`multiome_obj$AtaCNV_tumor_label` (`"tumor_cell"` vs. `"normal_cell"`):** Any cell whose segmented CNV burden exceeds the healthy reference threshold (`cell_cnv_burden > burden_cutoff`) is labeled **`"tumor_cell"`**; cells within the healthy diploid baseline are labeled **`"normal_cell"`**.
-3. **`multiome_obj$AtaCNV_subclone` (Clonal Subtypes):** Among the `"tumor_cell"` population, we cluster their segmented copy ratio profiles (`hclust` on `log(CNV_re$copy_ratio + 0.01)` with Ward's linkage, matching `AtaCNV::plot_heatmap()`) into CNA clonal subtypes (`"tumor_clone_1"`, `"tumor_clone_2"`, etc.) and report which chromosomes are gained or lost in each clone.
+# 3. Empirical 95th-percentile diploid threshold from Cortex Normal Reference cells
+baseline_mask <- cell_info_kept$cell_type == "normal"
+burden_cutoff <- as.numeric(quantile(cell_cnv_burden[baseline_mask], probs = 0.95, na.rm = TRUE))
+cat(sprintf("\nEmpirical 95%% Cortex Normal Reference CNV burden cutoff: %.5f (n_ref = %d cells)\n",
+            burden_cutoff, sum(baseline_mask)))
 
-```{r attach_to_seurat_and_plot, fig.width=18, fig.height=11}
-# 1. Empirical 95th-percentile diploid cutoff from healthy reference cells
-normal_ref_mask <- cell_info_kept$cell_type == "normal"
-normal_burdens  <- cell_cnv_burden[normal_ref_mask]
-burden_cutoff   <- if (length(normal_burdens) >= 10) {
-  as.numeric(quantile(normal_burdens, probs = 0.95, na.rm = TRUE))
-} else {
-  as.numeric(quantile(cell_cnv_burden, probs = 0.75, na.rm = TRUE))
-}
-
-cat(sprintf("Empirical 95%% healthy reference CNV burden cutoff: %.5f\n", burden_cutoff))
-
-# 2. Label every cell as "tumor_cell" vs "normal_cell"
-is_mutated_tumor <- (cell_cnv_burden > burden_cutoff) & (!normal_ref_mask)
+# 4. Classify "tumor_cell" vs "normal_cell"
+# Note: Tumor-Resident Normal cells are scored here too so we can verify their false-positive rate (~5% expected)!
+is_above_cutoff <- cell_cnv_burden > burden_cutoff
+# For biological label, baseline reference cells stay "normal_cell"; query cells > cutoff become "tumor_cell"
+is_mutated_tumor <- is_above_cutoff & (!cell_info_kept$is_normal_lineage)
 tumor_label_vec  <- ifelse(is_mutated_tumor, "tumor_cell", "normal_cell")
 names(tumor_label_vec) <- kept_cells
 
-# 3. Identify clonal subtypes (subclones) within "tumor_cell" using Ward hierarchical clustering
+# Also track raw threshold crossing (including Tumor-Resident Normal negative control)
+raw_high_cnv_vec <- ifelse(is_above_cutoff, "High_CNV (>95% Ref)", "Diploid (<=95% Ref)")
+
+# 5. Subclone clustering within putative "tumor_cell" nuclei across the 4-sample cohort
 subclone_vec <- rep("normal_cell", length(kept_cells))
 names(subclone_vec) <- kept_cells
-
 tumor_barcodes <- kept_cells[is_mutated_tumor]
+
 if (length(tumor_barcodes) >= 10) {
-  n_subclones <- min(3, max(2, floor(length(tumor_barcodes) / 50)))
+  n_subclones <- min(4, max(2, floor(length(tumor_barcodes) / 150)))
   tumor_cr_mat <- log(CNV_re$copy_ratio[tumor_barcodes, autosomal_mask, drop = FALSE] + 0.01)
-  hc_tum <- hclust(dist(tumor_cr_mat), method = "ward.D2")
+  # Use fast Ward clustering on top 30 PCs if > 3,000 tumor cells
+  if (nrow(tumor_cr_mat) > 3000) {
+    pc_mat <- irlba::prcomp_irlba(tumor_cr_mat, n = min(30, ncol(tumor_cr_mat) - 1))$x
+    hc_tum <- hclust(parallelDist::parallelDist(pc_mat), method = "ward.D2")
+  } else {
+    hc_tum <- hclust(dist(tumor_cr_mat), method = "ward.D2")
+  }
   cl_ids <- cutree(hc_tum, k = n_subclones)
   subclone_vec[tumor_barcodes] <- paste0("tumor_clone_", cl_ids)
 } else if (length(tumor_barcodes) > 0) {
   subclone_vec[tumor_barcodes] <- "tumor_clone_1"
 }
 
-# Print summary of "tumor_cell" vs "normal_cell" across ScType / Azimuth cell types
-cat("\nBreakdown of AtaCNV 'tumor_cell' vs 'normal_cell' across", celltype_col, ":\n")
-print(table(
-  CellType    = cell_info_kept$cluster,
-  Tumor_Label = tumor_label_vec
-))
+# Chromosome 7 segmented copy ratio (BRAF locus)
+chr7_cols <- bins_seg$chr == "chr7"
+chr7_ratio_vec <- if (any(chr7_cols)) {
+  rowMeans(CNV_re$copy_ratio[kept_cells, chr7_cols, drop = FALSE], na.rm = TRUE)
+} else {
+  rep(NA_real_, length(kept_cells))
+}
 
-# 4. Attach all AtaCNV labels and scores to multiome_obj@meta.data
-multiome_obj$AtaCNV_tumor_label   <- "normal_cell"
-multiome_obj$AtaCNV_subclone      <- "normal_cell"
-multiome_obj$AtaCNV_cluster_score <- NA_real_
-multiome_obj$AtaCNV_cell_burden   <- NA_real_
-multiome_obj$AtaCNV_chr7_ratio    <- NA_real_
-
-multiome_obj@meta.data[kept_cells, "AtaCNV_tumor_label"]   <- tumor_label_vec[kept_cells]
-multiome_obj@meta.data[kept_cells, "AtaCNV_subclone"]      <- subclone_vec[kept_cells]
-multiome_obj@meta.data[kept_cells, "AtaCNV_cluster_score"] <- cluster_cnv_scores[kept_cells]
-multiome_obj@meta.data[kept_cells, "AtaCNV_cell_burden"]   <- cell_cnv_burden[kept_cells]
-
-multiome_obj$AtaCNV_tumor_label <- factor(
-  multiome_obj$AtaCNV_tumor_label,
-  levels = c("normal_cell", "tumor_cell")
+# Build comprehensive per-cell joint results table
+joint_cna_df <- data.frame(
+  merged_cell_id       = kept_cells,
+  rna_cell_id          = meta_kept$rna_cell_id,
+  atac_barcode         = meta_kept$atac_barcode,
+  sample               = factor(meta_kept$sample, levels = sample_ids),
+  bio_group            = meta_kept$bio_group,
+  refined_celltype     = meta_kept$refined_celltype,
+  is_normal_lineage    = meta_kept$is_normal_lineage,
+  AtaCNV_baseline_ref  = baseline_mask,
+  AtaCNV_tumor_label   = factor(tumor_label_vec, levels = c("normal_cell", "tumor_cell")),
+  AtaCNV_raw_high_cnv  = raw_high_cnv_vec,
+  AtaCNV_subclone      = subclone_vec,
+  AtaCNV_cluster_score = as.numeric(cluster_cnv_scores[kept_cells]),
+  AtaCNV_cell_burden   = as.numeric(cell_cnv_burden[kept_cells]),
+  AtaCNV_chr7_ratio    = as.numeric(chr7_ratio_vec),
+  stringsAsFactors     = FALSE
 )
 
-chr7_cols <- bins_seg$chr == "chr7"
-if (any(chr7_cols)) {
-  multiome_obj@meta.data[kept_cells, "AtaCNV_chr7_ratio"] <- rowMeans(
-    CNV_re$copy_ratio[kept_cells, chr7_cols, drop = FALSE],
-    na.rm = TRUE
+write.csv(joint_cna_df, file = paste0(cna_out_dir, "Merged_4Samples_AtaCNV_cell_results.csv"), row.names = FALSE)
+saveRDS(joint_cna_df, file = paste0(cna_out_dir, "Merged_4Samples_AtaCNV_cell_results.rds"))
+
+# 6. Quantify Tumor Cell Proportions Across Samples (AC -> IF -> AMY -> TB)
+sample_prop_summary <- joint_cna_df %>%
+  dplyr::group_by(sample) %>%
+  dplyr::summarise(
+    total_cells            = dplyr::n(),
+    n_normal_lineage       = sum(is_normal_lineage),
+    pct_normal_high_cnv    = 100 * mean(AtaCNV_raw_high_cnv[is_normal_lineage] == "High_CNV (>95% Ref)"),
+    n_query_cells          = sum(!is_normal_lineage),
+    n_tumor_cells          = sum(AtaCNV_tumor_label == "tumor_cell"),
+    pct_tumor_of_all       = 100 * mean(AtaCNV_tumor_label == "tumor_cell"),
+    pct_tumor_of_query     = 100 * sum(AtaCNV_tumor_label == "tumor_cell") / pmax(sum(!is_normal_lineage), 1),
+    median_burden_all      = median(AtaCNV_cell_burden, na.rm = TRUE),
+    median_burden_query    = median(AtaCNV_cell_burden[!is_normal_lineage], na.rm = TRUE),
+    median_burden_normlin  = median(AtaCNV_cell_burden[is_normal_lineage], na.rm = TRUE),
+    .groups                = "drop"
   )
+
+write.csv(sample_prop_summary, file = paste0(cna_out_dir, "Sample_Tumor_Proportions_Summary.csv"), row.names = FALSE)
+knitr::kable(
+  sample_prop_summary,
+  digits  = 3,
+  caption = "Putative Neoplastic ('tumor_cell') Proportions & Negative-Control Normal-Lineage Check Across Samples"
+)
+
+# 7. Plot Regional Tumor Proportions & Burden Comparison (Cortex Normal vs Tumor-Resident Normal vs Regional Query)
+p_prop_bar <- ggplot(sample_prop_summary, aes(x = sample, y = pct_tumor_of_all, fill = sample)) +
+  geom_col(color = "grey25", width = 0.65) +
+  geom_text(
+    aes(label = sprintf("%.1f%%\n(%d / %d)", pct_tumor_of_all, n_tumor_cells, total_cells)),
+    vjust = -0.25, size = 3.5, fontface = "bold"
+  ) +
+  scale_fill_manual(values = c("GG001AC" = "#4DAF4A", "GG001IF" = "#FF7F00", "GG001AMY" = "#984EA3", "GG001TB" = "#E41A1C")) +
+  scale_y_continuous(limits = c(0, max(sample_prop_summary$pct_tumor_of_all) * 1.25 + 5)) +
+  labs(
+    title    = "Proportion of Putative Tumoral Cells ('tumor_cell') per Sample Region",
+    subtitle = "Expected Gradient: Adjacent Cortex (AC) < Interface (IF) < Tumor Bulk (TB)",
+    x        = "Sample Region",
+    y        = "Putative Tumoral Cells (% of Total Nuclei)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(legend.position = "none", plot.title = element_text(face = "bold"))
+
+# Stacked bar: Normal vs Tumor proportions per sample
+stack_df <- joint_cna_df %>%
+  dplyr::count(sample, AtaCNV_tumor_label) %>%
+  dplyr::group_by(sample) %>%
+  dplyr::mutate(pct = 100 * n / sum(n)) %>%
+  dplyr::ungroup()
+
+p_prop_stack <- ggplot(stack_df, aes(x = sample, y = pct, fill = AtaCNV_tumor_label)) +
+  geom_col(color = "grey25", width = 0.65) +
+  scale_fill_manual(values = c("normal_cell" = "grey80", "tumor_cell" = "#E41A1C"), name = "AtaCNV Call") +
+  labs(
+    title = "Composition: Diploid Normal vs Putative Tumor Cells",
+    x     = "Sample Region",
+    y     = "Percentage of Nuclei (%)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(plot.title = element_text(face = "bold"))
+
+# Violin + boxplot comparing Cortex Normal vs Tumor-Resident Normal vs Regional Query cells
+p_burden_groups <- ggplot(joint_cna_df, aes(x = bio_group, y = AtaCNV_cell_burden, fill = bio_group)) +
+  geom_violin(scale = "width", trim = TRUE, alpha = 0.75) +
+  geom_boxplot(width = 0.16, outlier.size = 0.3, fill = "white", alpha = 0.85) +
+  geom_hline(yintercept = burden_cutoff, linetype = "dashed", color = "#E41A1C", linewidth = 0.8) +
+  scale_fill_manual(values = c(
+    "01_Cortex_Normal_Ref"    = "#1B9E77",
+    "02_TumorResident_Normal" = "#66A61E",
+    "03_GG001AC_Query"        = "#A6CEE3",
+    "04_GG001IF_Query"        = "#FDBF6F",
+    "05_GG001AMY_Query"       = "#CAB2D6",
+    "06_GG001TB_Query"        = "#FB9A99"
+  )) +
+  labs(
+    title    = "Single-Cell Autosomal CNV Burden: Cortex Normal vs Tumor-Resident Normal vs Regional Query",
+    subtitle = sprintf("Dashed red = 95%% Cortex Normal Reference cutoff (%.5f) | Tumor-Resident Normal acts as internal negative control", burden_cutoff),
+    x        = NULL,
+    y        = "Segmented Autosomal CNV Burden (Mean (CopyRatio - 1)^2)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    legend.position = "none",
+    axis.text.x     = element_text(angle = 25, hjust = 1, face = "bold"),
+    plot.title      = element_text(face = "bold")
+  )
+
+p_regional_summary <- ((p_prop_bar | p_prop_stack) / p_burden_groups) +
+  plot_annotation(
+    title = "Patient GG001 Joint 4-Sample ATAC-CNA: Regional Tumor Proportions & Negative-Control Check",
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 14))
+  )
+
+print(p_regional_summary)
+ggsave(
+  filename = paste0(cna_out_dir, "Merged_4Samples_Regional_Tumor_Proportions.pdf"),
+  plot     = p_regional_summary,
+  width    = 16,
+  height   = 11
+)
+```
+
+---
+
+## 7. Genome-Wide Segmented Heatmap: Cortex Normal vs. Tumor-Resident Normal vs. Regional Query Cells
+
+We generate **two heatmaps**:
+1. **Native `AtaCNV::plot_heatmap()`** on a stratified balanced subset (up to `max_heatmap_cells` cells across all 6 biological groups) for both pre-segmentation (`norm_re$copy_ratio`) and post-segmentation (`CNV_re$copy_ratio`).
+2. **Comparison `ComplexHeatmap` (`Merged_4Samples_Comparison_Heatmap.pdf`/`.png`)** explicitly stacked in biological order from top to bottom:
+   - **`01_Cortex_Normal_Ref`** (Cortex Microglia / Endothelial / Oligodendrocytes)
+   - **`02_TumorResident_Normal`** (Tumor-resident Microglia / Endothelial / Oligodendrocytes — direct visual check right below Cortex Normal!)
+   - **`03_GG001AC_Query`** $\rightarrow$ **`04_GG001IF_Query`** $\rightarrow$ **`05_GG001AMY_Query`** $\rightarrow$ **`06_GG001TB_Query`** (showing the stepwise emergence of clonal chromosomal gains/losses from Adjacent Cortex to Interface to Tumor Bulk).
+
+```{r plot_merged_heatmaps, fig.width=18, fig.height=12}
+# Stratified balanced sampling across the 6 biological groups for fast, crystal-clear heatmaps
+set.seed(42)
+groups_present <- levels(joint_cna_df$bio_group)
+per_group_cap  <- ceiling(max_heatmap_cells / length(groups_present))
+
+heatmap_df <- joint_cna_df %>%
+  dplyr::group_by(bio_group) %>%
+  dplyr::group_modify(~ {
+    if (nrow(.x) > per_group_cap) {
+      .x[sample(seq_len(nrow(.x)), per_group_cap), , drop = FALSE]
+    } else {
+      .x
+    }
+  }) %>%
+  dplyr::ungroup() %>%
+  dplyr::arrange(bio_group, AtaCNV_cell_burden)
+
+hm_cells <- heatmap_df$merged_cell_id
+cat("Rendering joint comparison heatmaps with", length(hm_cells), "stratified cells across 6 biological groups:\n")
+print(table(heatmap_df$bio_group))
+
+# 1. Native AtaCNV::plot_heatmap() (Pre- & Post-Segmentation)
+AtaCNV::plot_heatmap(
+  copy_ratio      = norm_re$copy_ratio[hm_cells, , drop = FALSE],
+  cell_cluster    = as.character(heatmap_df$bio_group),
+  cell_annotation = as.character(heatmap_df$sample),
+  output_dir      = cna_out_dir,
+  output_name     = "Merged_4Samples_copy_ratio_norm.png"
+)
+
+AtaCNV::plot_heatmap(
+  copy_ratio      = CNV_re$copy_ratio[hm_cells, , drop = FALSE],
+  cell_cluster    = as.character(heatmap_df$bio_group),
+  cell_annotation = as.character(heatmap_df$sample),
+  output_dir      = cna_out_dir,
+  output_name     = "Merged_4Samples_CNV_segmented.png"
+)
+
+# 2. Custom ComplexHeatmap with Cortex Normal vs Tumor-Resident Normal vs AC/IF/AMY/TB side-by-side
+seg_mat_hm <- CNV_re$copy_ratio[hm_cells, autosomal_mask, drop = FALSE]
+bins_auto  <- bins_seg[autosomal_mask, , drop = FALSE]
+chr_factor <- factor(bins_auto$chr, levels = paste0("chr", 1:22))
+chr_labels <- gsub("^chr", "", as.character(chr_factor))
+chr_factor_short <- factor(chr_labels, levels = as.character(1:22))
+
+# Color scale centered at diploid 1.0 (blue = loss, white = 2N, red = gain)
+col_fun <- circlize::colorRamp2(c(0.5, 1.0, 1.5), c("#2166AC", "white", "#B2182B"))
+
+sample_cols <- c(
+  "GG001AC"  = "#4DAF4A",
+  "GG001IF"  = "#FF7F00",
+  "GG001AMY" = "#984EA3",
+  "GG001TB"  = "#E41A1C"
+)
+call_cols <- c("normal_cell" = "grey82", "tumor_cell" = "#E41A1C")
+
+row_ha <- ComplexHeatmap::rowAnnotation(
+  Sample     = heatmap_df$sample,
+  AtaCNV     = heatmap_df$AtaCNV_tumor_label,
+  col        = list(Sample = sample_cols, AtaCNV = call_cols),
+  width      = grid::unit(1.2, "cm"),
+  annotation_name_gp = grid::gpar(fontsize = 9, fontface = "bold")
+)
+
+# Alternating chromosome top strip
+chr_strip_cols <- setNames(rep(c("grey80", "grey95"), 11), as.character(1:22))
+col_ha <- ComplexHeatmap::HeatmapAnnotation(
+  Chr = chr_factor_short,
+  col = list(Chr = chr_strip_cols),
+  show_legend = FALSE,
+  show_annotation_name = FALSE,
+  simple_anno_size = grid::unit(0.3, "cm")
+)
+
+ht_comp <- ComplexHeatmap::Heatmap(
+  matrix            = seg_mat_hm,
+  name              = "Copy Ratio\n(2N = 1.0)",
+  col               = col_fun,
+  cluster_rows      = FALSE,   # Already ordered by bio_group and CNV burden within each slice
+  cluster_columns   = FALSE,
+  row_split         = heatmap_df$bio_group,
+  column_split      = chr_factor_short,
+  row_title_rot     = 0,
+  row_title_gp      = grid::gpar(fontsize = 9, fontface = "bold"),
+  column_title_gp   = grid::gpar(fontsize = 8, fontface = "bold"),
+  row_gap           = grid::unit(1.5, "mm"),
+  column_gap        = grid::unit(0.4, "mm"),
+  border            = TRUE,
+  show_row_names    = FALSE,
+  show_column_names = FALSE,
+  left_annotation   = row_ha,
+  top_annotation    = col_ha,
+  use_raster        = TRUE,
+  raster_quality    = 2
+)
+
+ComplexHeatmap::draw(
+  ht_comp,
+  column_title    = "Patient GG001 Joint 4-Sample ATAC-CNA: Cortex Normal vs Tumor-Resident Normal vs Regional Query (chr1-chr22)",
+  column_title_gp = grid::gpar(fontsize = 13, fontface = "bold"),
+  merge_legend    = TRUE
+)
+
+pdf(file = paste0(cna_out_dir, "Merged_4Samples_Comparison_Heatmap.pdf"), width = 20, height = 11)
+ComplexHeatmap::draw(
+  ht_comp,
+  column_title    = "Patient GG001 Joint 4-Sample ATAC-CNA: Cortex Normal vs Tumor-Resident Normal vs Regional Query (chr1-chr22)",
+  column_title_gp = grid::gpar(fontsize = 13, fontface = "bold"),
+  merge_legend    = TRUE
+)
+dev.off()
+
+png(filename = paste0(cna_out_dir, "Merged_4Samples_Comparison_Heatmap.png"), width = 2400, height = 1350, res = 150)
+ComplexHeatmap::draw(
+  ht_comp,
+  column_title    = "Patient GG001 Joint 4-Sample ATAC-CNA: Cortex Normal vs Tumor-Resident Normal vs Regional Query (chr1-chr22)",
+  column_title_gp = grid::gpar(fontsize = 13, fontface = "bold"),
+  merge_legend    = TRUE
+)
+dev.off()
+
+cat("Saved Comparison Heatmaps to:", cna_out_dir, "\n")
+```
+
+---
+
+## 8. Project Joint 4-Sample `AtaCNV` Results onto the RPCA-Integrated 4-Sample UMAP
+
+Finally, we import the RPCA-integrated 4-sample Ganglioglioma object (`int_dynf_sct_rpca.Rds`), transfer all joint `AtaCNV` labels and scores (`AtaCNV_tumor_label`, `AtaCNV_subclone`, `AtaCNV_cell_burden`, `AtaCNV_cluster_score`, `AtaCNV_chr7_ratio`, `AtaCNV_bio_group`, `AtaCNV_sample`, `refined_celltype`) by cell ID, and plot:
+1. **The 6-Panel Joint Cohort UMAP Summary** (`Merged_4Samples_AtaCNV_Integrated_UMAP.pdf`), and
+2. **A 4-Panel Split-by-Sample UMAP** (`Merged_4Samples_AtaCNV_TumorCells_SplitBySample.pdf`) displaying **`"tumor_cell"` (red)** vs. **`"normal_cell"` (grey)** across `GG001AC`, `GG001IF`, `GG001AMY`, and `GG001TB` side-by-side!
+
+```{r project_onto_integrated_umap, fig.width=18, fig.height=12}
+if (!file.exists(integrated_rds_path)) {
+  stop("RPCA-integrated Seurat RDS not found at: ", integrated_rds_path)
 }
 
-# Attach segmented copy ratios as a Seurat Assay ("AtaCNV")
-if (identical(kept_cells, colnames(multiome_obj))) {
-  multiome_obj[["AtaCNV"]] <- Seurat::CreateAssayObject(data = t(CNV_re$copy_ratio))
+cat("Loading RPCA-integrated 4-sample Seurat object...\n")
+integrated_obj <- readRDS(integrated_rds_path)
+int_cells <- colnames(integrated_obj)
+
+# Match joint AtaCNV results to integrated_obj by exact rna_cell_id (fallback: atac_barcode)
+m_int <- match(int_cells, joint_cna_df$rna_cell_id)
+if (sum(!is.na(m_int)) == 0) {
+  m_int <- match(int_cells, joint_cna_df$atac_barcode)
 }
+cat(sprintf("Matched %d / %d integrated cells (%.1f%%) to joint 4-sample AtaCNV calls.\n",
+            sum(!is.na(m_int)), length(int_cells), 100 * mean(!is.na(m_int))))
 
-# 5. Plot "tumor_cell" classification, clonal subtypes, and CNV scores on UMAP
-umap_red <- if ("wnn.umap" %in% names(multiome_obj@reductions)) "wnn.umap" else "umap"
+meta_attach <- data.frame(
+  AtaCNV_sample        = as.character(joint_cna_df$sample[m_int]),
+  AtaCNV_bio_group     = as.character(joint_cna_df$bio_group[m_int]),
+  AtaCNV_refined_type  = as.character(joint_cna_df$refined_celltype[m_int]),
+  AtaCNV_tumor_label   = as.character(joint_cna_df$AtaCNV_tumor_label[m_int]),
+  AtaCNV_subclone      = as.character(joint_cna_df$AtaCNV_subclone[m_int]),
+  AtaCNV_cluster_score = as.numeric(joint_cna_df$AtaCNV_cluster_score[m_int]),
+  AtaCNV_cell_burden   = as.numeric(joint_cna_df$AtaCNV_cell_burden[m_int]),
+  AtaCNV_chr7_ratio    = as.numeric(joint_cna_df$AtaCNV_chr7_ratio[m_int]),
+  row.names            = int_cells,
+  stringsAsFactors     = FALSE
+)
 
-p1 <- DimPlot(multiome_obj, reduction = umap_red, group.by = celltype_col, label = TRUE, repel = TRUE) +
-  ggtitle(paste0(sample_id, " - ", celltype_col))
+meta_attach$AtaCNV_tumor_label[is.na(meta_attach$AtaCNV_tumor_label)] <- "No_ATAC_CNA"
+meta_attach$AtaCNV_subclone[is.na(meta_attach$AtaCNV_subclone)]       <- "No_ATAC_CNA"
+meta_attach$AtaCNV_sample <- factor(meta_attach$AtaCNV_sample, levels = sample_ids)
+meta_attach$AtaCNV_tumor_label <- factor(
+  meta_attach$AtaCNV_tumor_label,
+  levels = c("No_ATAC_CNA", "normal_cell", "tumor_cell")
+)
+
+integrated_obj <- AddMetaData(integrated_obj, metadata = meta_attach)
+
+# Resolve integrated UMAP reduction
+reds <- names(integrated_obj@reductions)
+umap_red <- if (integrated_umap_reduction %in% reds) {
+  integrated_umap_reduction
+} else {
+  reds[grepl("umap", reds, ignore.case = TRUE)][1]
+}
+cat("Projecting joint AtaCNV results onto integrated reduction:", umap_red, "\n")
+
+p1 <- DimPlot(integrated_obj, reduction = umap_red, group.by = "AtaCNV_refined_type",
+              label = TRUE, repel = TRUE, pt.size = 0.25) +
+  ggtitle("Refined Transferred Cell Types (Script 05)")
 
 p2 <- DimPlot(
-  multiome_obj,
+  integrated_obj,
   reduction = umap_red,
   group.by  = "AtaCNV_tumor_label",
-  cols      = c("normal_cell" = "grey80", "tumor_cell" = "#E41A1C"),
-  order     = "tumor_cell"
-) +
-  ggtitle("AtaCNV Classification (tumor_cell vs normal_cell)")
+  cols      = c("No_ATAC_CNA" = "grey92", "normal_cell" = "grey75", "tumor_cell" = "#E41A1C"),
+  order     = "tumor_cell",
+  pt.size   = 0.25
+) + ggtitle("Joint AtaCNV Classification (tumor_cell vs normal_cell)")
 
 p3 <- DimPlot(
-  multiome_obj,
+  integrated_obj,
   reduction = umap_red,
   group.by  = "AtaCNV_subclone",
   label     = TRUE,
-  repel     = TRUE
-) +
-  ggtitle("AtaCNV Clonal Subtypes (AtaCNV_subclone)")
+  repel     = TRUE,
+  pt.size   = 0.25
+) + ggtitle("Joint AtaCNV Clonal Subtypes")
 
-p4 <- FeaturePlot(multiome_obj, reduction = umap_red, features = "AtaCNV_cluster_score",
-                  cols = c("grey90", "orange", "firebrick")) +
-  ggtitle("AtaCNV::CNV_score (Cluster Burden)")
+p4 <- FeaturePlot(integrated_obj, reduction = umap_red, features = "AtaCNV_cluster_score",
+                  cols = c("grey90", "orange", "firebrick"), pt.size = 0.25) +
+  ggtitle("AtaCNV::CNV_score (Sample x CellType Burden)")
 
-p5 <- FeaturePlot(multiome_obj, reduction = umap_red, features = "AtaCNV_cell_burden",
-                  cols = c("grey90", "orange", "firebrick")) +
-  ggtitle("Single-Cell CNV Burden (CNV_re$copy_ratio)")
+p5 <- FeaturePlot(integrated_obj, reduction = umap_red, features = "AtaCNV_cell_burden",
+                  cols = c("grey90", "orange", "firebrick"), pt.size = 0.25) +
+  ggtitle("Single-Cell Autosomal CNV Burden")
 
-p6 <- FeaturePlot(multiome_obj, reduction = umap_red, features = "AtaCNV_chr7_ratio",
-                  cols = c("#2166AC", "grey90", "#B2182B")) +
+p6 <- FeaturePlot(integrated_obj, reduction = umap_red, features = "AtaCNV_chr7_ratio",
+                  cols = c("#2166AC", "grey90", "#B2182B"), pt.size = 0.25) +
   ggtitle("Segmented chr7 Copy Ratio (BRAF Locus)")
 
-combined_umap <- (p1 | p2 | p3) / (p4 | p5 | p6)
-print(combined_umap)
+combined_int_umap <- (p1 | p2 | p3) / (p4 | p5 | p6) +
+  plot_annotation(
+    title = "Patient GG001 RPCA-Integrated 4-Sample UMAP — Joint ATAC-CNA Results",
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 15))
+  )
+
+print(combined_int_umap)
+
+# Split UMAP by sample (AC -> IF -> AMY -> TB) to visually compare regional tumor density!
+sub_with_sample <- subset(integrated_obj, cells = colnames(integrated_obj)[!is.na(integrated_obj$AtaCNV_sample)])
+p_split_tumor <- DimPlot(
+  sub_with_sample,
+  reduction = umap_red,
+  group.by  = "AtaCNV_tumor_label",
+  split.by  = "AtaCNV_sample",
+  cols      = c("No_ATAC_CNA" = "grey92", "normal_cell" = "grey78", "tumor_cell" = "#E41A1C"),
+  order     = "tumor_cell",
+  ncol      = 2,
+  pt.size   = 0.3
+) + ggtitle("Putative Tumoral Cells ('tumor_cell') Across Patient GG001 Spatial Regions (AC -> IF -> AMY -> TB)")
+
+print(p_split_tumor)
 
 ggsave(
-  filename = paste0(cna_out_dir, sample_id, "_AtaCNV_UMAP_summary.pdf"),
-  plot     = combined_umap,
-  width    = 18,
-  height   = 11
+  filename = paste0(cna_out_dir, "Merged_4Samples_AtaCNV_Integrated_UMAP.pdf"),
+  plot     = combined_int_umap,
+  width    = 20,
+  height   = 12
+)
+ggsave(
+  filename = paste0(cna_out_dir, "Merged_4Samples_AtaCNV_TumorCells_SplitBySample.pdf"),
+  plot     = p_split_tumor,
+  width    = 16,
+  height   = 12
 )
 
-# Save updated Seurat object (now containing $AtaCNV_tumor_label and $AtaCNV_subclone)
-out_seurat_rds <- file.path(output_dir, paste0(sample_id, "_multiome_merged_with_AtaCNV.rds"))
-saveRDS(multiome_obj, file = out_seurat_rds)
-cat("Saved updated Multiome object with 'AtaCNV_tumor_label' ('tumor_cell' vs 'normal_cell') to:\n  ",
-    out_seurat_rds, "\n")
+# Always save lightweight metadata aligned to integrated_obj (zero C-stack risk)
+saveRDS(meta_attach, file = paste0(cna_out_dir, "integrated_obj_AtaCNV_metadata.rds"))
+
+out_int_rds <- paste0(cna_out_dir, "integrated_ganglioglioma_with_Joint_AtaCNV.rds")
+tryCatch({
+  integrated_obj@commands <- list()
+  integrated_obj@tools    <- list()
+  saveRDS(integrated_obj, file = out_int_rds)
+  cat("Saved updated integrated Seurat object with Joint AtaCNV results to:\n  ", out_int_rds, "\n")
+}, error = function(e) {
+  message("Note: Full saveRDS(integrated_obj) hit Linux C-stack limit (", e$message, ").\n",
+          "Attach joint AtaCNV metadata anytime with:\n",
+          "  meta <- readRDS('", paste0(cna_out_dir, "integrated_obj_AtaCNV_metadata.rds"), "')\n",
+          "  integrated_obj <- AddMetaData(integrated_obj, metadata = meta)")
+})
 ```
 
 ---
