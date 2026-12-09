@@ -164,10 +164,10 @@ per_sample_fragments   <- setNames(
 # NOTE: Intentionally excludes OPCs / Astro / Neurons / RG since glial/neuronal
 # lineages can harbor somatic CNAs in Ganglioglioma.
 normal_celltype_patterns <- c(
-  "microglia", "^mg($|[_\\- ])", "micro-pvm", "macrophage", "immune",
+  "microglia", "^mg($|[_ -])", "micro-pvm", "macrophage", "immune",
   "t cell", "nk cell", "b cell", "monocyte", "myeloid",
-  "endothelial", "^endo($|[_\\- ])", "pericyte", "vlmc", "vascular", "vasc",
-  "oligodendrocyte", "^oligo($|[_\\- ])"
+  "endothelial", "^endo($|[_ -])", "pericyte", "vlmc", "vascular", "vasc",
+  "oligodendrocyte", "^oligo($|[_ -])"
 )
 
 # Baseline Strategy:
@@ -221,7 +221,7 @@ print(table(Sample = labels_df$source_sample_mapped))
 
 # Helper to strip sample prefixes (e.g., "GG001AC_AAAC..." -> "AAAC...") for robust matching
 strip_prefix <- function(bc, samp) {
-  sub(paste0("^", samp, "[_\\-#:]"), "", bc)
+  sub(paste0("^", samp, "[_#:-]"), "", bc)
 }
 
 # 2. Load (or build) each sample's 1 Mbp bin count matrix and match to refined labels
@@ -505,19 +505,21 @@ Using the joint segmented autosomal copy ratios (`CNV_re$copy_ratio`, `chr1`–`
 4. Classifies every cell across all 4 samples (including evaluating **Tumor-Resident Normal cells** independently as a negative control!) and quantifies the **exact percentage of `"tumor_cell"` in `GG001AC`, `GG001IF`, `GG001AMY`, and `GG001TB`**.
 
 ```{r score_and_compare_regions, fig.width=16, fig.height=10}
-# 1. Cluster-level CNV burden using AtaCNV::CNV_score()
-CNV <- CNV_re$copy_ratio
-cluster_cnv_scores <- AtaCNV::CNV_score(
-  copy_ratio = CNV_re$copy_ratio,
-  cluster    = cell_info_kept$cluster,
-  delXY      = TRUE
-)
+# 1. Cluster-level CNV burden (exact AtaCNV::CNV_score formula, with drop = FALSE so 1-cell clusters don't crash)
+bins_seg       <- AtaCNV::str2bin(colnames(CNV_re$copy_ratio))
+autosomal_mask <- !(bins_seg$chr %in% c("chrX", "chrY"))
+auto_cr_mat    <- CNV_re$copy_ratio[, autosomal_mask, drop = FALSE]
+
+cluster_cnv_scores <- numeric(nrow(auto_cr_mat))
 names(cluster_cnv_scores) <- kept_cells
+for (cl in unique(cell_info_kept$cluster)) {
+  f <- cell_info_kept$cluster == cl
+  cl_means <- colMeans(auto_cr_mat[f, , drop = FALSE], na.rm = TRUE)
+  cluster_cnv_scores[f] <- mean((cl_means - 1)^2, na.rm = TRUE)
+}
 
 # 2. Single-cell autosomal CNV burden (chr1-chr22)
-bins_seg        <- AtaCNV::str2bin(colnames(CNV_re$copy_ratio))
-autosomal_mask  <- !(bins_seg$chr %in% c("chrX", "chrY"))
-cell_cnv_burden <- rowMeans((CNV_re$copy_ratio[, autosomal_mask, drop = FALSE] - 1)^2, na.rm = TRUE)
+cell_cnv_burden <- rowMeans((auto_cr_mat - 1)^2, na.rm = TRUE)
 
 # 3. Empirical 95th-percentile diploid threshold from Cortex Normal Reference cells
 baseline_mask <- cell_info_kept$cell_type == "normal"
