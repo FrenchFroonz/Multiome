@@ -1,0 +1,660 @@
+---
+title: "Batch Effect Verification: Unintegrated 4-Sample RNA & ATAC UMAP Embeddings"
+author: "Ganglioglioma Multiome Pipeline"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = TRUE,
+  fig.width = 18,
+  fig.height = 7
+)
+```
+
+## Overview: Evaluating Batch Effects Without Integration (RNA & ATAC)
+
+This standalone verification notebook embeds all four spatial Ganglioglioma samples (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`) into a **shared unintegrated UMAP space** — **without** running RPCA, Harmony, or Reciprocal LSI (`rlsi`) batch correction — to directly visualize and quantify the true extent of sample-to-sample batch effects in both modalities:
+
+1. **Part A — Unintegrated 4-Sample snRNA-seq UMAP:**
+   - Merges the 4 preprocessed RNA Seurat objects (`filtered_GG001*_SCT.rds`), runs a single unintegrated PCA + UMAP (`dims = 1:30`), and plots cells colored by:
+     - **Sample of Origin** (`orig.ident` / `sample_origin`),
+     - **Transferred Label** (`predicted.celltype` from Script `05` Wang 2025 / Regal reference), and
+     - **`ScType` Label** (`ScType`).
+2. **Part B — Unintegrated 4-Sample snATAC-seq UMAP:**
+   - **Important ATAC Prerequisite (Why Raw Merge Alone Fails):** Because MACS2 peaks were called independently per sample, each sample's `"ATAC"` assay has different peak coordinates. Merging non-identical peak sets without unifying coordinates creates artificial 100% batch separation.
+   - Following the official Signac *"Merging Objects"* workflow, we first build a **shared consensus peak set** (`GenomicRanges::reduce()` across all 4 samples' MACS2 peaks), re-quantify each sample's `atac_fragments.tsv.gz` onto those **identical consensus peaks** (`Signac::FeatureMatrix()`), merge the 4 objects **without batch integration**, and run standard unintegrated **TF-IDF $\rightarrow$ SVD (LSI) $\rightarrow$ UMAP (`dims = 2:30`)**, coloring by **Sample of Origin**, **Transferred Label**, and **`ScType`**.
+3. **Part C — Quantitative Batch-Mixing Comparison (RNA vs. ATAC):**
+   - Computes de novo Leiden/Louvain clusters on each unintegrated embedding and measures each cluster's **sample-origin dominance (%) and normalized Shannon mixing entropy** (0 = completely sample-specific / severe batch effect; 1 = perfectly mixed across all 4 samples), providing an objective RNA vs. ATAC batch-effect diagnostic.
+
+---
+
+## 1. Configure Input Paths & Verification Parameters
+
+```{r config}
+# ==============================================================================
+# 1. Sample Identifiers (Ordered: Access Cortex -> Interface -> Amygdala -> Tumor Bulk)
+# ==============================================================================
+sample_ids <- c("GG001AC", "GG001IF", "GG001AMY", "GG001TB")
+
+# ==============================================================================
+# 2. Preprocessed Unintegrated RNA Object Paths
+# ==============================================================================
+rna_dir <- "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data"
+
+rna_sct_paths <- setNames(
+  file.path(rna_dir, paste0("filtered_", sample_ids, "_SCT.rds")),
+  sample_ids
+)
+# Fallback / ScType source if ScType lives in filtered_<samp>_RNA.rds
+rna_base_paths <- setNames(
+  file.path(rna_dir, paste0("filtered_", sample_ids, "_RNA.rds")),
+  sample_ids
+)
+
+# ==============================================================================
+# 3. Preprocessed Multiome ATAC Objects & Fragment Paths (for Part B)
+# ==============================================================================
+multiome_dirs <- setNames(paste0("./outputs/test_", sample_ids), sample_ids)
+
+atac_fragments_paths <- setNames(
+  paste0("/data-pure/sequencing/ngs/NGS2026_10893/HG38/count/cellranger/", sample_ids, "/atac_fragments.tsv.gz"),
+  sample_ids
+)
+
+# ==============================================================================
+# 4. Transferred Labels from Script 05 (Wang 2025 preferred, Regal fallback)
+# ==============================================================================
+transferred_labels_wang  <- "./outputs/05_Reference_Mapping_Wang2025/All_Samples_Transferred_Labels_Metadata.rds"
+transferred_labels_regal <- "./outputs/05_Reference_Mapping/All_Samples_Transferred_Labels_Metadata.rds"
+
+transferred_labels_rds <- if (file.exists(transferred_labels_wang)) {
+  transferred_labels_wang
+} else {
+  transferred_labels_regal
+}
+transferred_label_col <- "predicted.celltype"
+
+# ==============================================================================
+# 5. Dimensionality Reduction & Output Directory
+# ==============================================================================
+rna_dims_use  <- 1:30
+atac_dims_use <- 2:30   # Skip LSI dim 1 (sequencing depth correlation)
+
+output_dir <- "./outputs/06_Batch_Effect_Verification"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+sample_palette <- c(
+  "GG001AC"  = "#4DAF4A",
+  "GG001IF"  = "#FF7F00",
+  "GG001AMY" = "#984EA3",
+  "GG001TB"  = "#E41A1C"
+)
+
+cat("Samples:             ", paste(sample_ids, collapse = ", "), "\n")
+cat("Transferred labels:  ", transferred_labels_rds, "\n")
+cat("Output directory:    ", output_dir, "\n")
+```
+
+---
+
+## 2. Load Required Libraries & Helper Functions
+
+```{r load_libraries}
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(Signac)
+  library(GenomicRanges)
+  library(GenomeInfoDb)
+  library(EnsDb.Hsapiens.v86)
+  library(Matrix)
+  library(ggplot2)
+  library(patchwork)
+  library(dplyr)
+  library(tidyr)
+  library(scales)
+})
+
+if (requireNamespace("future", quietly = TRUE)) {
+  future::plan("sequential")
+}
+options(future.globals.maxSize = Inf)
+
+# Helper: strip leading sample prefix (e.g. "GG001AC_AAAC..." -> "AAAC...") for robust matching
+strip_prefix <- function(bc, samp) {
+  sub(paste0("^", samp, "[_#:-]"), "", bc)
+}
+
+# Helper: find ScType column name inside metadata (case-insensitive variants)
+find_sctype_col <- function(meta_df) {
+  cands <- c("ScType", "sctype", "SCType", "sctype_classification")
+  hit <- intersect(cands, colnames(meta_df))
+  if (length(hit) > 0) return(hit[1])
+  return(NULL)
+}
+
+# Load Script 05 transferred labels if available
+labels_df <- if (file.exists(transferred_labels_rds)) {
+  cat("Loaded transferred labels from:", transferred_labels_rds, "\n")
+  readRDS(transferred_labels_rds)
+} else {
+  warning("Transferred labels RDS not found at: ", transferred_labels_rds,
+          " -> transferred_label will be 'Unavailable'.")
+  NULL
+}
+
+# Helper: match a sample's cell barcodes to Script 05 transferred labels
+match_transferred_labels <- function(barcodes, samp, lab_df, col_name = "predicted.celltype") {
+  out <- rep("Unannotated", length(barcodes))
+  if (is.null(lab_df)) return(out)
+  sub_lab <- lab_df %>% dplyr::filter(source_sample_mapped == samp)
+  if (nrow(sub_lab) == 0) return(out)
+  
+  idx <- match(barcodes, sub_lab$cell_id)
+  if (mean(!is.na(idx)) < 0.50) {
+    idx <- match(strip_prefix(barcodes, samp), strip_prefix(sub_lab$cell_id, samp))
+  }
+  ok <- !is.na(idx)
+  out[ok] <- as.character(sub_lab[[col_name]][idx[ok]])
+  out
+}
+
+# Helper: compute cluster-level sample-mixing Shannon entropy (0 = pure batch, 1 = perfect mixing)
+compute_batch_mixing <- function(clusters, samples, modality_label) {
+  df <- data.frame(cluster = as.character(clusters), sample = as.character(samples), stringsAsFactors = FALSE)
+  n_samples <- length(unique(df$sample))
+  df %>%
+    dplyr::count(cluster, sample) %>%
+    dplyr::group_by(cluster) %>%
+    dplyr::summarise(
+      n_cells          = sum(n),
+      dominant_sample  = sample[which.max(n)],
+      dominant_pct     = 100 * max(n) / sum(n),
+      norm_entropy     = {
+        p <- n / sum(n)
+        -sum(p * log(p)) / log(max(n_samples, 2))
+      },
+      .groups          = "drop"
+    ) %>%
+    dplyr::mutate(modality = modality_label) %>%
+    dplyr::arrange(norm_entropy)
+}
+```
+
+---
+
+## 3. Part A — Unintegrated 4-Sample snRNA-seq UMAP (Batch Effect Verification)
+
+We load each sample's preprocessed RNA Seurat object (`filtered_GG001*_SCT.rds`), ensure `orig.ident` / `sample_origin`, `ScType`, and Script `05` `transferred_label` are attached, **`merge()` all 4 objects WITHOUT integration**, and compute a single unintegrated PCA + UMAP (`dims = 1:30`).
+
+```{r unintegrated_rna_umap, fig.width=21, fig.height=7}
+rna_list <- list()
+
+for (samp in sample_ids) {
+  cat("\n--- Loading preprocessed RNA sample:", samp, "---\n")
+  path_use <- if (file.exists(rna_sct_paths[[samp]])) rna_sct_paths[[samp]] else rna_base_paths[[samp]]
+  if (!file.exists(path_use)) {
+    stop("Preprocessed RNA RDS not found for ", samp, " at: ", path_use)
+  }
+  obj <- readRDS(path_use)
+  cat("  Loaded", ncol(obj), "cells | Assays:", paste(names(obj@assays), collapse = ", "), "\n")
+  
+  # Preserve raw orig.ident and store guaranteed clean sample_origin
+  if (!"orig.ident" %in% colnames(obj@meta.data) || all(obj$orig.ident == "SeuratProject")) {
+    obj$orig.ident <- samp
+  }
+  obj$sample_origin <- samp
+  
+  # Attach transferred label from Script 05
+  obj$transferred_label <- match_transferred_labels(
+    barcodes = colnames(obj),
+    samp     = samp,
+    lab_df   = labels_df,
+    col_name = transferred_label_col
+  )
+  
+  # Locate ScType label (check inside current object first, then fallback to filtered_<samp>_RNA.rds)
+  sc_col <- find_sctype_col(obj@meta.data)
+  if (!is.null(sc_col)) {
+    obj$ScType_label <- as.character(obj@meta.data[[sc_col]])
+  } else if (file.exists(rna_base_paths[[samp]]) && path_use != rna_base_paths[[samp]]) {
+    cat("  'ScType' not in SCT object; fetching from", basename(rna_base_paths[[samp]]), "...\n")
+    base_obj <- readRDS(rna_base_paths[[samp]])
+    sc_col_b <- find_sctype_col(base_obj@meta.data)
+    if (!is.null(sc_col_b)) {
+      bc_q <- colnames(obj)
+      bc_b <- colnames(base_obj)
+      m <- match(bc_q, bc_b)
+      if (mean(!is.na(m)) < 0.50) m <- match(strip_prefix(bc_q, samp), strip_prefix(bc_b, samp))
+      sc_vec <- rep("Unannotated", ncol(obj))
+      sc_vec[!is.na(m)] <- as.character(base_obj@meta.data[[sc_col_b]][m[!is.na(m)]])
+      obj$ScType_label <- sc_vec
+    } else {
+      obj$ScType_label <- "Unannotated"
+    }
+    rm(base_obj); gc(verbose = FALSE)
+  } else {
+    obj$ScType_label <- "Unannotated"
+  }
+  obj$ScType_label[is.na(obj$ScType_label) | obj$ScType_label == ""] <- "Unannotated"
+  
+  # Ensure cell names are unique across all 4 samples before merge()
+  rna_list[[samp]] <- obj
+}
+
+# Check if cell barcodes are already unique across samples; if not, add sample prefix
+all_bc_rna <- unlist(lapply(rna_list, colnames))
+need_prefix_rna <- any(duplicated(all_bc_rna))
+if (need_prefix_rna) {
+  cat("Adding sample ID prefixes during merge() to ensure unique cell barcodes...\n")
+  merged_rna <- merge(
+    x            = rna_list[[1]],
+    y            = rna_list[-1],
+    add.cell.ids = names(rna_list),
+    project      = "GG001_Unintegrated_RNA"
+  )
+} else {
+  merged_rna <- merge(
+    x       = rna_list[[1]],
+    y       = rna_list[-1],
+    project = "GG001_Unintegrated_RNA"
+  )
+}
+
+# Compute shared variable features across the 4 unintegrated samples
+use_sct_unint <- all(vapply(rna_list, function(o) "SCT" %in% names(o@assays), logical(1)))
+shared_sct_feats <- character(0)
+if (use_sct_unint) {
+  sct_var_feats <- SelectIntegrationFeatures(object.list = rna_list, nfeatures = 3000, verbose = FALSE)
+  scale_gene_lists <- lapply(rna_list, function(o) rownames(GetAssayData(o, assay = "SCT", layer = "scale.data")))
+  shared_scale_genes <- Reduce(intersect, scale_gene_lists)
+  shared_sct_feats <- intersect(sct_var_feats, shared_scale_genes)
+  cat("Shared SCT variable features present in all 4 scale.data layers:", length(shared_sct_feats), "\n")
+}
+rm(rna_list); gc(verbose = FALSE)
+
+merged_rna$sample_origin <- factor(merged_rna$sample_origin, levels = sample_ids)
+
+# Run UNINTEGRATED PCA + UMAP (NO RPCA, NO Harmony, NO IntegrateLayers!)
+if (use_sct_unint && length(shared_sct_feats) >= 500) {
+  cat("Running unintegrated PCA + UMAP on merged 'SCT' assay (NO integration)...\n")
+  DefaultAssay(merged_rna) <- "SCT"
+  VariableFeatures(merged_rna) <- shared_sct_feats
+  merged_rna <- RunPCA(merged_rna, assay = "SCT", features = shared_sct_feats, npcs = max(rna_dims_use), verbose = FALSE)
+} else {
+  cat("Running unintegrated LogNormalize + PCA + UMAP on merged 'RNA' assay (NO integration)...\n")
+  DefaultAssay(merged_rna) <- "RNA"
+  if (inherits(merged_rna[["RNA"]], "Assay5") && length(Layers(merged_rna[["RNA"]])) > 1) {
+    merged_rna[["RNA"]] <- JoinLayers(merged_rna[["RNA"]])
+  }
+  merged_rna <- NormalizeData(merged_rna, verbose = FALSE)
+  merged_rna <- FindVariableFeatures(merged_rna, nfeatures = 3000, verbose = FALSE)
+  merged_rna <- ScaleData(merged_rna, features = VariableFeatures(merged_rna), verbose = FALSE)
+  merged_rna <- RunPCA(merged_rna, npcs = max(rna_dims_use), verbose = FALSE)
+}
+
+merged_rna <- RunUMAP(merged_rna, reduction = "pca", dims = rna_dims_use, reduction.name = "umap.unint", verbose = FALSE)
+merged_rna <- FindNeighbors(merged_rna, reduction = "pca", dims = rna_dims_use, verbose = FALSE)
+merged_rna <- FindClusters(merged_rna, resolution = 0.5, verbose = FALSE)
+
+# Compute RNA batch-mixing diagnostics
+rna_mixing_df <- compute_batch_mixing(
+  clusters       = merged_rna$seurat_clusters,
+  samples        = merged_rna$sample_origin,
+  modality_label = "RNA (Unintegrated)"
+)
+
+# Plot 3 side-by-side Unintegrated RNA UMAPs
+p_rna_sample <- DimPlot(
+  merged_rna,
+  reduction = "umap.unint",
+  group.by  = "sample_origin",
+  cols      = sample_palette,
+  shuffle   = TRUE,
+  pt.size   = 0.25,
+  raster    = (ncol(merged_rna) > 40000)
+) + ggtitle(paste0("Unintegrated RNA (n = ", ncol(merged_rna), ")\nColored by Sample of Origin (orig.ident)"))
+
+p_rna_trans <- DimPlot(
+  merged_rna,
+  reduction = "umap.unint",
+  group.by  = "transferred_label",
+  label     = TRUE,
+  repel     = TRUE,
+  pt.size   = 0.25,
+  raster    = (ncol(merged_rna) > 40000)
+) + ggtitle("Unintegrated RNA\nColored by Transferred Label (Script 05)")
+
+p_rna_sctype <- DimPlot(
+  merged_rna,
+  reduction = "umap.unint",
+  group.by  = "ScType_label",
+  label     = TRUE,
+  repel     = TRUE,
+  pt.size   = 0.25,
+  raster    = (ncol(merged_rna) > 40000)
+) + ggtitle("Unintegrated RNA\nColored by ScType Label")
+
+p_rna_3panel <- (p_rna_sample | p_rna_trans | p_rna_sctype) +
+  plot_annotation(
+    title = "Batch Effect Verification: Unintegrated 4-Sample snRNA-seq UMAP (No Integration)",
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 15))
+  )
+
+print(p_rna_3panel)
+
+p_rna_split <- DimPlot(
+  merged_rna,
+  reduction = "umap.unint",
+  group.by  = "transferred_label",
+  split.by  = "sample_origin",
+  ncol      = 2,
+  pt.size   = 0.25,
+  raster    = (ncol(merged_rna) > 40000)
+) + ggtitle("Unintegrated RNA UMAP — Split by Sample of Origin")
+
+print(p_rna_split)
+
+ggsave(file.path(output_dir, "01_Unintegrated_RNA_BatchEffect_3Panel_UMAP.pdf"), p_rna_3panel, width = 24, height = 8)
+ggsave(file.path(output_dir, "01_Unintegrated_RNA_SplitBySample_UMAP.pdf"), p_rna_split, width = 16, height = 12)
+
+# Free merged_rna RAM before building the 4-sample unintegrated ATAC object
+rm(merged_rna, p_rna_sample, p_rna_trans, p_rna_sctype, p_rna_3panel, p_rna_split)
+gc(verbose = FALSE)
+cat("Freed merged_rna from RAM before Part B (Unintegrated ATAC).\n")
+```
+
+---
+
+## 4. Part B — Unintegrated 4-Sample snATAC-seq UMAP (Shared Consensus Peaks, No Integration)
+
+To embed all 4 samples' ATAC-seq data into a single unintegrated UMAP without artificial peak-coordinate mismatch:
+1. Load each sample's post-QC Multiome object (`<samp>_multiome_merged.rds`) to extract its validated ATAC barcodes, `ScType` metadata, and MACS2 peak `GRanges`.
+2. Build a **unified consensus peak set** across all 4 samples using `GenomicRanges::reduce()` (`20 < width < 10,000 bp`, standard `hg38` chromosomes, ENCODE blacklist removed).
+3. Re-quantify each sample's `atac_fragments.tsv.gz` onto those **exact shared consensus peaks** via `Signac::FeatureMatrix()` (cached to disk as `consensus_atac_<samp>.rds` so re-runs finish in seconds).
+4. **`merge()`** the 4 `ChromatinAssay` objects **without Reciprocal LSI (`rlsi`) or Harmony**, and run unintegrated `RunTFIDF()` $\rightarrow$ `FindTopFeatures()` $\rightarrow$ `RunSVD()` $\rightarrow$ `RunUMAP(reduction = "lsi", dims = 2:30)`.
+
+```{r unintegrated_atac_umap, fig.width=21, fig.height=7}
+# 1. Extract post-QC barcodes, fragment barcode maps, MACS2 peak GRanges, and ScType from each sample's Multiome RDS
+sample_peaks_list     <- list()
+sample_barcodes       <- list()
+sample_frag_cell_maps <- list()
+sample_sctype_list    <- list()
+
+for (samp in sample_ids) {
+  s_dir <- multiome_dirs[[samp]]
+  cand_rds <- c(
+    file.path(s_dir, paste0(samp, "_multiome_merged_with_AtaCNV.rds")),
+    file.path(s_dir, paste0(samp, "_multiome_merged_with_chromvar.rds")),
+    file.path(s_dir, paste0(samp, "_multiome_merged.rds"))
+  )
+  rds_hit <- cand_rds[file.exists(cand_rds)][1]
+  if (is.na(rds_hit)) {
+    stop("No processed Multiome RDS found for sample ", samp, " in: ", s_dir)
+  }
+  cat("Reading ATAC peaks & barcodes for", samp, "from:", basename(rds_hit), "\n")
+  m_obj <- readRDS(rds_hit)
+  DefaultAssay(m_obj) <- "ATAC"
+  
+  sample_peaks_list[[samp]] <- granges(m_obj[["ATAC"]])
+  sample_barcodes[[samp]]   <- colnames(m_obj)
+  
+  # Preserve exact Seurat-cell -> fragment-file-barcode mapping (handles prefixed barcodes cleanly)
+  existing_frags <- Fragments(m_obj[["ATAC"]])
+  if (length(existing_frags) > 0 && length(GetFragmentData(existing_frags[[1]], slot = "cells")) > 0) {
+    fc_map <- GetFragmentData(existing_frags[[1]], slot = "cells")
+    sample_frag_cell_maps[[samp]] <- fc_map[intersect(names(fc_map), colnames(m_obj))]
+  } else {
+    bc_raw <- strip_prefix(colnames(m_obj), samp)
+    sample_frag_cell_maps[[samp]] <- setNames(bc_raw, colnames(m_obj))
+  }
+  
+  sc_col <- find_sctype_col(m_obj@meta.data)
+  sc_vec <- if (!is.null(sc_col)) as.character(m_obj@meta.data[[sc_col]]) else rep("Unannotated", ncol(m_obj))
+  sc_vec[is.na(sc_vec) | sc_vec == ""] <- "Unannotated"
+  names(sc_vec) <- colnames(m_obj)
+  sample_sctype_list[[samp]] <- sc_vec
+  
+  rm(m_obj); gc(verbose = FALSE)
+}
+
+# 2. Build unified consensus peak set across all 4 samples (Signac Merging Objects standard)
+consensus_peaks_rds <- file.path(output_dir, "consensus_4sample_ATAC_peaks.rds")
+if (file.exists(consensus_peaks_rds)) {
+  cat("Loading cached 4-sample consensus ATAC peak set...\n")
+  consensus_peaks <- readRDS(consensus_peaks_rds)
+} else {
+  cat("Building unified 4-sample consensus peak set via GenomicRanges::reduce()...\n")
+  all_peaks_gr <- do.call(c, unname(sample_peaks_list))
+  consensus_peaks <- GenomicRanges::reduce(x = all_peaks_gr)
+  
+  # Filter peak width (20 bp < width < 10,000 bp), standard hg38 chromosomes, and ENCODE blacklist
+  peak_widths <- width(consensus_peaks)
+  consensus_peaks <- consensus_peaks[peak_widths > 20 & peak_widths < 10000]
+  consensus_peaks <- GenomeInfoDb::keepStandardChromosomes(consensus_peaks, pruning.mode = "coarse")
+  consensus_peaks <- subsetByOverlaps(consensus_peaks, ranges = Signac::blacklist_hg38_unified, invert = TRUE)
+  saveRDS(consensus_peaks, file = consensus_peaks_rds)
+}
+cat("Unified consensus peak set:", length(consensus_peaks), "non-overlapping peaks across all 4 samples.\n")
+
+# 3. Quantify each sample's ATAC fragments on the shared consensus peaks (cached per sample)
+atac_obj_list <- list()
+for (samp in sample_ids) {
+  cache_atac_rds <- file.path(output_dir, paste0("consensus_atac_", samp, ".rds"))
+  bc_s <- sample_barcodes[[samp]]
+  
+  if (file.exists(cache_atac_rds)) {
+    cat("Loading cached consensus ATAC object for", samp, "...\n")
+    a_obj <- readRDS(cache_atac_rds)
+  } else {
+    frag_path <- atac_fragments_paths[[samp]]
+    if (!file.exists(frag_path)) {
+      stop("ATAC fragments file not found for ", samp, " at: ", frag_path)
+    }
+    cat("Quantifying", samp, "(", length(bc_s), "cells) on", length(consensus_peaks), "consensus peaks...\n")
+    frags <- CreateFragmentObject(
+      path               = frag_path,
+      cells              = sample_frag_cell_maps[[samp]],
+      validate.fragments = FALSE
+    )
+    counts_mat <- FeatureMatrix(
+      fragments = frags,
+      features  = consensus_peaks,
+      cells     = names(sample_frag_cell_maps[[samp]]),
+      verbose   = FALSE
+    )
+    chrom_assay <- CreateChromatinAssay(
+      counts    = counts_mat,
+      fragments = frags,
+      sep       = c("-", "-")
+    )
+    a_obj <- CreateSeuratObject(counts = chrom_assay, assay = "ATAC", project = samp)
+    saveRDS(a_obj, file = cache_atac_rds)
+    rm(counts_mat, chrom_assay, frags); gc(verbose = FALSE)
+  }
+  
+  # Attach sample_origin, orig.ident, transferred_label (Script 05), and ScType_label
+  a_obj$orig.ident        <- samp
+  a_obj$sample_origin     <- samp
+  a_obj$ScType_label      <- sample_sctype_list[[samp]][colnames(a_obj)]
+  a_obj$transferred_label <- match_transferred_labels(
+    barcodes = colnames(a_obj),
+    samp     = samp,
+    lab_df   = labels_df,
+    col_name = transferred_label_col
+  )
+  atac_obj_list[[samp]] <- a_obj
+}
+
+# 4. Merge all 4 consensus-peak ATAC objects WITHOUT batch integration
+all_bc_atac <- unlist(lapply(atac_obj_list, colnames))
+if (any(duplicated(all_bc_atac))) {
+  merged_atac <- merge(
+    x            = atac_obj_list[[1]],
+    y            = atac_obj_list[-1],
+    add.cell.ids = names(atac_obj_list),
+    project      = "GG001_Unintegrated_ATAC"
+  )
+} else {
+  merged_atac <- merge(
+    x       = atac_obj_list[[1]],
+    y       = atac_obj_list[-1],
+    project = "GG001_Unintegrated_ATAC"
+  )
+}
+rm(atac_obj_list); gc(verbose = FALSE)
+
+merged_atac$sample_origin <- factor(merged_atac$sample_origin, levels = sample_ids)
+DefaultAssay(merged_atac) <- "ATAC"
+
+# 5. Run UNINTEGRATED LSI (TF-IDF -> SVD) + UMAP (dims 2:30, NO rLSI integration!)
+cat("Running unintegrated ATAC TF-IDF -> SVD (LSI) -> UMAP (dims 2:30, NO integration)...\n")
+merged_atac <- RunTFIDF(merged_atac, verbose = FALSE)
+merged_atac <- FindTopFeatures(merged_atac, min.cutoff = 20, verbose = FALSE)
+merged_atac <- RunSVD(merged_atac, n = max(atac_dims_use), verbose = FALSE)
+merged_atac <- RunUMAP(merged_atac, reduction = "lsi", dims = atac_dims_use, reduction.name = "umap.atac.unint", verbose = FALSE)
+merged_atac <- FindNeighbors(merged_atac, reduction = "lsi", dims = atac_dims_use, verbose = FALSE)
+merged_atac <- FindClusters(merged_atac, resolution = 0.5, verbose = FALSE)
+
+# Compute ATAC batch-mixing diagnostics
+atac_mixing_df <- compute_batch_mixing(
+  clusters       = merged_atac$seurat_clusters,
+  samples        = merged_atac$sample_origin,
+  modality_label = "ATAC (Unintegrated)"
+)
+
+# Plot 3 side-by-side Unintegrated ATAC UMAPs
+p_atac_sample <- DimPlot(
+  merged_atac,
+  reduction = "umap.atac.unint",
+  group.by  = "sample_origin",
+  cols      = sample_palette,
+  shuffle   = TRUE,
+  pt.size   = 0.25,
+  raster    = (ncol(merged_atac) > 40000)
+) + ggtitle(paste0("Unintegrated ATAC (n = ", ncol(merged_atac), ")\nColored by Sample of Origin (orig.ident)"))
+
+p_atac_trans <- DimPlot(
+  merged_atac,
+  reduction = "umap.atac.unint",
+  group.by  = "transferred_label",
+  label     = TRUE,
+  repel     = TRUE,
+  pt.size   = 0.25,
+  raster    = (ncol(merged_atac) > 40000)
+) + ggtitle("Unintegrated ATAC\nColored by Transferred Label (Script 05)")
+
+p_atac_sctype <- DimPlot(
+  merged_atac,
+  reduction = "umap.atac.unint",
+  group.by  = "ScType_label",
+  label     = TRUE,
+  repel     = TRUE,
+  pt.size   = 0.25,
+  raster    = (ncol(merged_atac) > 40000)
+) + ggtitle("Unintegrated ATAC\nColored by ScType Label")
+
+p_atac_3panel <- (p_atac_sample | p_atac_trans | p_atac_sctype) +
+  plot_annotation(
+    title = "Batch Effect Verification: Unintegrated 4-Sample snATAC-seq UMAP (Shared Consensus Peaks, No Integration)",
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 15))
+  )
+
+print(p_atac_3panel)
+
+p_atac_split <- DimPlot(
+  merged_atac,
+  reduction = "umap.atac.unint",
+  group.by  = "transferred_label",
+  split.by  = "sample_origin",
+  ncol      = 2,
+  pt.size   = 0.25,
+  raster    = (ncol(merged_atac) > 40000)
+) + ggtitle("Unintegrated ATAC UMAP — Split by Sample of Origin")
+
+print(p_atac_split)
+
+ggsave(file.path(output_dir, "02_Unintegrated_ATAC_BatchEffect_3Panel_UMAP.pdf"), p_atac_3panel, width = 24, height = 8)
+ggsave(file.path(output_dir, "02_Unintegrated_ATAC_SplitBySample_UMAP.pdf"), p_atac_split, width = 16, height = 12)
+```
+
+---
+
+## 5. Part C — Quantitative Batch-Effect Comparison (Unintegrated RNA vs. Unintegrated ATAC)
+
+To complement visual inspection of the UMAPs, we compare **normalized Shannon sample-mixing entropy** across unintegrated clusters in RNA vs. ATAC:
+- **Normalized Entropy $\approx 1.0$:** Cluster contains a balanced mix of cells from all 4 samples (weak batch effect / shared cell types across regions).
+- **Normalized Entropy $\approx 0.0$:** Cluster is dominated by a single sample (either strong technical batch effect **or** a genuine region-specific population such as Tumor-Bulk-only neoplastic cells or Amygdala-specific neurons — verify by checking `dominant_sample` and the cell type labels in the UMAPs above!).
+
+```{r quantitative_batch_comparison, fig.width=14, fig.height=6}
+mixing_all_df <- dplyr::bind_rows(rna_mixing_df, atac_mixing_df)
+write.csv(mixing_all_df, file = file.path(output_dir, "03_Batch_Mixing_Entropy_RNA_vs_ATAC.csv"), row.names = FALSE)
+
+knitr::kable(
+  mixing_all_df %>%
+    dplyr::group_by(modality) %>%
+    dplyr::summarise(
+      n_clusters             = dplyr::n(),
+      median_mixing_entropy  = median(norm_entropy, na.rm = TRUE),
+      mean_dominant_sample_pct = mean(dominant_pct, na.rm = TRUE),
+      n_single_sample_gt80pct  = sum(dominant_pct > 80),
+      .groups                = "drop"
+    ),
+  digits  = 3,
+  caption = "Quantitative Batch-Mixing Summary: Unintegrated RNA vs. Unintegrated ATAC"
+)
+
+p_mix_ent <- ggplot(mixing_all_df, aes(x = modality, y = norm_entropy, fill = modality)) +
+  geom_violin(alpha = 0.7, trim = TRUE) +
+  geom_boxplot(width = 0.2, fill = "white", alpha = 0.85) +
+  geom_jitter(aes(color = dominant_sample), width = 0.12, size = 2.2, alpha = 0.85) +
+  scale_fill_manual(values = c("RNA (Unintegrated)" = "#377EB8", "ATAC (Unintegrated)" = "#984EA3"), guide = "none") +
+  scale_color_manual(values = sample_palette, name = "Dominant Sample") +
+  scale_y_continuous(limits = c(0, 1.05)) +
+  labs(
+    title    = "Sample-Mixing Entropy Across Unintegrated Clusters",
+    subtitle = "1.0 = Perfectly mixed across all 4 samples | 0.0 = Single-sample cluster",
+    x        = NULL,
+    y        = "Normalized Shannon Entropy"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(plot.title = element_text(face = "bold"))
+
+p_mix_dom <- ggplot(mixing_all_df, aes(x = modality, y = dominant_pct, fill = modality)) +
+  geom_violin(alpha = 0.7, trim = TRUE) +
+  geom_boxplot(width = 0.2, fill = "white", alpha = 0.85) +
+  geom_jitter(aes(color = dominant_sample), width = 0.12, size = 2.2, alpha = 0.85) +
+  geom_hline(yintercept = 80, linetype = "dashed", color = "#E41A1C") +
+  scale_fill_manual(values = c("RNA (Unintegrated)" = "#377EB8", "ATAC (Unintegrated)" = "#984EA3"), guide = "none") +
+  scale_color_manual(values = sample_palette, name = "Dominant Sample") +
+  scale_y_continuous(limits = c(0, 105)) +
+  labs(
+    title    = "Single-Sample Dominance (%) per Unintegrated Cluster",
+    subtitle = "Clusters > 80% from one sample indicate batch effects or region-specific populations",
+    x        = NULL,
+    y        = "Cells from Dominant Sample (%)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(plot.title = element_text(face = "bold"))
+
+p_mix_combined <- (p_mix_ent | p_mix_dom) + plot_layout(guides = "collect")
+print(p_mix_combined)
+
+ggsave(file.path(output_dir, "03_Batch_Mixing_Entropy_RNA_vs_ATAC.pdf"), p_mix_combined, width = 14, height = 6)
+```
+
+---
+
+## Session Information
+
+```{r session_info}
+sessionInfo()
+```

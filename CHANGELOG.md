@@ -4,7 +4,16 @@ All notable changes, architectural updates, and code modifications for this repo
 
 ---
 
-## [Current - 2026-12-09]
+## [Current - 2026-12-10]
+### Added
+- **`06_Batch_Effect_Verification_Unintegrated_RNA_ATAC.Rmd`**: Standalone batch-effect verification notebook embedding all 4 samples (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`) into shared **unintegrated** UMAP spaces (no RPCA, Harmony, or rLSI) for both modalities:
+  - **Part A (Unintegrated RNA):** Merges preprocessed RNA objects (`filtered_GG001*_SCT.rds`), runs unintegrated PCA + UMAP (`dims = 1:30`), and plots 3 side-by-side UMAPs colored by **Sample of Origin** (`orig.ident` / `sample_origin`), **Transferred Label** (Script `05` Wang 2025 / Regal), and **`ScType`** (+ split-by-sample view).
+  - **Part B (Unintegrated ATAC):** Unifies all 4 samples' MACS2 peaks into a shared consensus peak set (`GenomicRanges::reduce()`), re-quantifies each sample's fragments (`Signac::FeatureMatrix`), merges without integration, runs unintegrated TF-IDF + SVD (LSI) + UMAP (`dims = 2:30`), and plots colored by **Sample of Origin**, **Transferred Label**, and **`ScType`**.
+  - **Part C (Quantitative Batch-Mixing Diagnostics):** Computes normalized Shannon sample-mixing entropy and single-sample dominance (%) across unintegrated RNA vs. ATAC clusters.
+
+---
+
+## [2026-12-09]
 ### Changed
 - **Updated `05_Reference_Mapping_Label_Transfer.Rmd` for Wang et al. 2025 Reference:**
   - Pointed `reference_rds_path` to `/data-pure/workspace/fdervis/Ganglioglioma/Wang_Reference/wang2025_slim.rds` and `ref_celltype_col` to `"type_updated"`, outputting to `./outputs/05_Reference_Mapping_Wang2025/` so previous Regal reference outputs remain intact.
