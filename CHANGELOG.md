@@ -5,7 +5,16 @@ All notable changes, architectural updates, and code modifications for this repo
 ---
 
 ## [Current - 2026-12-10]
+### Changed
+- **Upgraded `04_ATAC_CNA_Inference.Rmd` with Dual-Baseline Architecture, Profile Correlation, CNA-Quiet Guardrail & Multi-Chromosome Comparison:**
+  - **Adopt #1 (Dual Baseline):** Runs **Run A (`GG001AC` Astrocyte + OPC + Tri-IPC glial baseline)** alongside **Run B (`GG001AC` Microglia + Vascular + Oligodendrocytes, auto-reusing cached Run B `.rds` files)**, computes per-cell Pearson/Spearman concordance, and flags Run-B-only chromatin-accessibility artifacts (`DualBaseline_Chromosome_Concordance.csv`).
+  - **Adopt #2 (Clonal Profile Correlation):** Computes Pearson correlation (`tumor_profile_cor`) of every cell across all 4 regions against the consensus `GG001TB` autosomal log2 copy-ratio profile, requiring **both** `cna_burden_runA > 95% AC Glial Ref` and `tumor_profile_cor > 0.35` to call `"tumor_cell"` (eliminating healthy cortical neuron false positives).
+  - **Adopt #3 (CNA-Quiet Guardrail):** Automatically tests `GG001TB` vs. `GG001AC` glial burden (one-sided Wilcoxon test + max chromosome shift) and prints a clear warning if patient `GG001` is CNA-quiet.
+  - **Adopt #4 (Run A vs. Run B Multi-Chromosome Profiles):** Plots Run A vs. Run B consensus chromosomal profiles across `chr1`–`chr22` highlighting canonical loci (`1p`, `chr5`, `chr6`, `chr7` [*BRAF*/*EGFR*], `chr9` [*CDKN2A/B*], `chr12`), and exports `03_cell_cna_calls.tsv`.
+
 ### Added
+- **`ANALYSIS_REPORT.md`**: Created living analysis report tracking biological/technical hypotheses (**H1**–**H6**), empirical Script `04` Chunk 6 & Script `06` batch-mixing results, and the biological/mathematical rationale for Dual-Baseline `AtaCNV` upgrades.
+- **Updated `TODO.md`**: Added **"Required Foundation for All 4-Sample Regulatory ATAC Analyses"** (built on Script `06` Part 2B's unified consensus peak set) and Dual-Baseline `AtaCNV` + `InferCNV` multimodal CNA consensus roadmap items.
 - **`06_Batch_Effect_Verification_Unintegrated_RNA_ATAC.Rmd`**: Standalone batch-effect verification notebook embedding all 4 samples (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`) into shared **unintegrated** UMAP spaces (no RPCA, Harmony, or rLSI) for both modalities:
   - **Part A (Unintegrated RNA):** Merges preprocessed RNA objects (`filtered_GG001*_SCT.rds`), runs unintegrated PCA + UMAP (`dims = 1:30`), and plots 3 side-by-side UMAPs colored by **Sample of Origin** (`orig.ident` / `sample_origin`), **Transferred Label** (Script `05` Wang 2025 / Regal), and **`ScType`** (+ split-by-sample view).
   - **Part B (Unintegrated ATAC):** Unifies all 4 samples' MACS2 peaks into a shared consensus peak set (`GenomicRanges::reduce()`), re-quantifies each sample's fragments (`Signac::FeatureMatrix`), merges without integration, runs unintegrated TF-IDF + SVD (LSI) + UMAP (`dims = 2:30`), and plots colored by **Sample of Origin**, **Transferred Label**, and **`ScType`**.

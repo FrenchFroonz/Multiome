@@ -1,5 +1,5 @@
 ---
-title: "Joint 4-Sample Single-Cell ATAC Copy Number Alteration Inference Using AtaCNV (XiDsLab/AtaCNV)"
+title: "Joint 4-Sample Dual-Baseline Single-Cell ATAC Copy Number Alteration Inference (AtaCNV)"
 author: "Ganglioglioma Multiome Pipeline"
 date: "`r Sys.Date()`"
 output: 
@@ -20,13 +20,25 @@ knitr::opts_chunk$set(
 )
 ```
 
-## Overview: Joint 4-Sample `AtaCNV` Across Patient `GG001` (`AC`, `IF`, `AMY`, `TB`)
+## Overview: Joint 4-Sample Dual-Baseline `AtaCNV` Across Patient `GG001`
 
-Because all four spatial samples (`GG001AC` Adjacent/Access Cortex, `GG001IF` Interface, `GG001AMY` Amygdala, and `GG001TB` Tumor Bulk) originate from **the same patient (`GG001`)** and share the exact same germline genome, running **`AtaCNV`** ([`XiDsLab/AtaCNV`](https://github.com/XiDsLab/AtaCNV/tree/main)) jointly on the **merged 4-sample 1 Mbp count matrix** using the refined reference-transferred cell-type labels from Script `05` provides three major advantages over single-sample runs:
+All four spatial samples come from **the same Ganglioglioma patient (`GG001`)** and share an identical germline genome:
+- **`GG001AC` (Adjacent Cortex):** Non-neoplastic cortical tissue adjacent to the resection corridor.
+- **`GG001IF` (Interface):** Brain region anatomically located **between** where the Tumor Body (`GG001TB`) and the Adjacent Cortex (`GG001AC`) were collected.
+- **`GG001AMY` (Amygdala):** Mesial temporal structure evaluated as an independent query region (not assumed tumor-free, as temporal-lobe gangliogliomas can involve the amygdala).
+- **`GG001TB` (Tumor Body):** Core tumor resection with the highest expected neoplastic purity.
 
-1. **Patient-Matched Cortex Diploid Baseline (`GG001AC` Normal Lineages):** Uses non-neoplastic microenvironment cells from the Adjacent Cortex (`GG001AC` Microglia, Endothelial, Vascular, Mature Oligodendrocytes) as the shared diploid ($2N$) baseline inside `AtaCNV::normalize(mode = "normal cells")`.
-2. **Built-In Negative Control (Tumor-Resident Normal vs. Cortex Normal):** Because Tumor-resident normal cells (`TB`/`IF`/`AMY` Microglia, Endothelial, Oligodendrocytes) are held out from the Cortex baseline, they can be directly compared side-by-side against Cortex normal cells in the segmented heatmap — confirming there is no sample-level batch artifact between cortex and tumor bulk.
-3. **Unified Clonal Breakpoints & Regional Tumor Proportions (`AC` $\rightarrow$ `IF` $\rightarrow$ `AMY` $\rightarrow$ `TB`):** `MBICseq` segments all 4 samples onto identical chromosomal breakpoints, enabling direct quantification of the stepwise increase in putative neoplastic (`"tumor_cell"`) proportions from Adjacent Cortex (`GG001AC`) through Interface (`GG001IF`) to Tumor Bulk (`GG001TB`), and projecting those calls onto the **RPCA-integrated 4-sample UMAP**.
+### Why This Upgraded Pipeline Uses a Dual-Baseline + Profile-Correlation + CNA-Quiet Architecture
+Our first single-baseline `AtaCNV` run (using only `GG001AC` Microglia/Vascular/Oligodendrocytes) revealed a critical biological phenomenon: even inside healthy Adjacent Cortex (`GG001AC`), mature cortical neurons (`EN-*`, cluster `CNV_score = 0.0038–0.0046`) and glia (`Astrocyte`/`OPC`, `0.0015–0.0020`) showed **3–7× higher apparent squared deviation** than Microglia (`0.00066`), causing `21.3%` of healthy `GG001AC` cells to cross the Microglia 95th-percentile threshold!
+
+To solve this rigorously, this notebook implements **four synergistic methodological upgrades**:
+1. **Dual-Baseline `AtaCNV` (Run A vs. Run B + Concordance Check):**
+   - **Run A (Primary — Lineage-Matched Glial Baseline):** Normalizes against **`GG001AC` Astrocytes + OPCs + Tri-IPC** (matched to the glial/glioneuronal chromatin landscape of Ganglioglioma).
+   - **Run B (Sensitivity Control — Microenvironment Baseline):** Normalizes against **`GG001AC` Microglia + Vascular + Oligodendrocytes** (reusing cached `merged_norm_re.rds` / `merged_CNV_re.rds` if already computed!).
+   - Comparing Run A vs. Run B separates **true somatic CNAs** (concordant in both runs) from **lineage chromatin accessibility artifacts** (present only when comparing glia/neurons to microglia).
+2. **Clonal Profile Correlation (`tumor_profile_cor`):** Rather than classifying cells by scalar burden alone, every cell across `AC`, `IF`, `AMY`, and `TB` is correlated against the **consensus `GG001TB` autosomal CNA profile** so random noise or neuronal chromatin offsets cannot masquerade as tumor cells.
+3. **Automatic CNA-Quiet Ganglioglioma Guardrail:** Statistically tests whether `GG001TB` exceeds `GG001AC` diploid controls — flagging CNA-quiet (*BRAF* V600E diploid) tumors automatically instead of over-calling noise.
+4. **Multi-Chromosome Run A vs. Run B Consensus Profile Comparison:** Directly overlays Run A and Run B across `chr1`–`chr22`, highlighting canonical glioma/ganglioglioma loci (`chr1p`, `chr5`, `chr6`, `chr7`, `chr9`, `chr12`) and flagging Run-B-only chromatin artifact chromosomes.
 
 ---
 
@@ -114,19 +126,19 @@ if (is.null(bin_info_hg38$gc)) {
 
 ---
 
-## 2. Configure 4-Sample Cohort Paths, Refined Labels & Baseline Strategy
+## 2. Configure 4-Sample Cohort Paths, Dual-Baseline Patterns & Calling Thresholds
 
 ```{r config}
 # ==============================================================================
-# 1. Sample Order (Adjacent Cortex -> Interface -> Amygdala -> Tumor Bulk)
+# 1. Sample Order (Adjacent Cortex -> Interface -> Amygdala -> Tumor Body)
 # ==============================================================================
-sample_ids <- c("GG001AC", "GG001IF", "GG001AMY", "GG001TB")
+sample_ids       <- c("GG001AC", "GG001IF", "GG001AMY", "GG001TB")
 cortex_sample_id <- "GG001AC"
+tumor_sample_id  <- "GG001TB"
 
 # ==============================================================================
 # 2. Refined Transferred Labels from Script 05 (Wang 2025 preferred, Regal fallback)
 # ==============================================================================
-# Point to the output of 05_Reference_Mapping_Label_Transfer.Rmd:
 transferred_labels_rds_wang  <- "./outputs/05_Reference_Mapping_Wang2025/All_Samples_Transferred_Labels_Metadata.rds"
 transferred_labels_rds_regal <- "./outputs/05_Reference_Mapping/All_Samples_Transferred_Labels_Metadata.rds"
 
@@ -135,22 +147,14 @@ transferred_labels_rds <- if (file.exists(transferred_labels_rds_wang)) {
 } else {
   transferred_labels_rds_regal
 }
-
-# Which column from Script 05 to use as the refined cell-type annotation:
-# Options: "predicted.celltype" or "predicted.celltype.filtered"
 refined_label_col <- "predicted.celltype"
 
 # ==============================================================================
-# 3. RPCA-Integrated 4-Sample Seurat Object (for projecting joint AtaCNV onto UMAP)
+# 3. RPCA-Integrated 4-Sample Seurat Object & Per-Sample ATAC Inputs
 # ==============================================================================
-integrated_rds_path <- "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data/int_dynf_sct_rpca.Rds"
+integrated_rds_path       <- "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data/int_dynf_sct_rpca.Rds"
 integrated_umap_reduction <- "umap.rpca"
 
-# ==============================================================================
-# 4. Per-Sample ATAC Inputs (Reuses Cached 1 Mbp input.rds if Already Built!)
-# ==============================================================================
-# If ./outputs/test_<samp>/AtaCNV/input.rds already exists, it is loaded in ~1 second.
-# Otherwise, the script builds it from the sample's multiome RDS + atac_fragments.tsv.gz.
 per_sample_output_dirs <- setNames(paste0("./outputs/test_", sample_ids), sample_ids)
 per_sample_fragments   <- setNames(
   paste0("/data-pure/sequencing/ngs/NGS2026_10893/HG38/count/cellranger/", sample_ids, "/atac_fragments.tsv.gz"),
@@ -158,80 +162,80 @@ per_sample_fragments   <- setNames(
 )
 
 # ==============================================================================
-# 5. Diploid Baseline & Heatmap Settings
+# 4. Dual-Baseline Lineage Definitions (Case-Insensitive POSIX Regexes)
 # ==============================================================================
-# Non-neoplastic brain microenvironment cell types (case-insensitive regex):
-# NOTE: Intentionally excludes OPCs / Astro / Neurons / RG since glial/neuronal
-# lineages can harbor somatic CNAs in Ganglioglioma.
-normal_celltype_patterns <- c(
+# RUN A (Primary — Lineage-Matched Glial Baseline in Adjacent Cortex GG001AC):
+# Biological rationale: Ganglioglioma neoplastic cells derive from glial/glioneuronal
+# progenitors (astrocytic / OPC-like chromatin state). Using diploid Adjacent Cortex
+# Astrocytes & OPCs cancels out glial-specific open chromatin domains.
+glial_baseline_patterns <- c(
+  "astrocyte", "^astro($|[_ -])", "\\bopc\\b", "tri-ipc"
+)
+
+# RUN B (Sensitivity Control — Microenvironment Baseline in Adjacent Cortex GG001AC):
+# Biological rationale: Immune (Microglia), Vascular (Endothelial/Pericytes), and
+# mature Oligodendrocytes are non-neoplastic microenvironment cells. Comparing Run A vs
+# Run B isolates true DNA CNAs (present in both) from chromatin accessibility artifacts.
+tme_baseline_patterns <- c(
   "microglia", "^mg($|[_ -])", "micro-pvm", "macrophage", "immune",
   "t cell", "nk cell", "b cell", "monocyte", "myeloid",
   "endothelial", "^endo($|[_ -])", "pericyte", "vlmc", "vascular", "vasc",
   "oligodendrocyte", "^oligo($|[_ -])"
 )
 
-# Baseline Strategy:
-# - "AC_normal_lineages" (Recommended): Uses ONLY Adjacent Cortex (GG001AC) normal-lineage
-#   cells (Microglia/Endo/Vasc/Oligo) as the AtaCNV diploid baseline, holding out Tumor-resident
-#   normal cells (TB/IF/AMY Microglia/Endo/Oligo) as an independent negative control!
-# - "all_samples_normal_lineages": Pools normal-lineage cells from all 4 samples as baseline.
-baseline_strategy <- "AC_normal_lineages"
+# ==============================================================================
+# 5. Calling Thresholds & Output Directories
+# ==============================================================================
+# Burden quantile on Adjacent Cortex diploid reference cells (0.95 = 95th percentile;
+# 0.99 = stricter anchor cutoff for defining the consensus GG001TB tumor profile)
+ref_burden_quantile  <- 0.95
+tb_anchor_quantile   <- 0.99
+min_profile_cor      <- 0.35  # Minimum Pearson r to consensus GG001TB CNA profile
+max_heatmap_cells    <- 4000  # Stratified cap for crisp, fast ComplexHeatmap rendering
 
-# Maximum cells shown in heatmaps (stratified evenly across biological groups for fast rendering;
-# ALL cells are always used for normalization, segmentation, burden scoring, and UMAPs!)
-max_heatmap_cells <- 4000
+# Output directories (must end with "/" as required by AtaCNV)
+cna_out_dir  <- "./outputs/04_AtaCNV_Merged_4Samples/"
+runA_out_dir <- paste0(cna_out_dir, "run_A_glial_lineage/")
+runB_out_dir <- paste0(cna_out_dir, "run_B_tme/")
+dir.create(cna_out_dir,  showWarnings = FALSE, recursive = TRUE)
+dir.create(runA_out_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(runB_out_dir, showWarnings = FALSE, recursive = TRUE)
 
-# Joint 4-sample output directory (must end with "/" for AtaCNV)
-cna_out_dir <- "./outputs/04_AtaCNV_Merged_4Samples/"
-dir.create(cna_out_dir, showWarnings = FALSE, recursive = TRUE)
-
-cat("Samples (ordered):   ", paste(sample_ids, collapse = " -> "), "\n")
-cat("Refined labels RDS:  ", transferred_labels_rds, "\n")
-cat("Baseline strategy:   ", baseline_strategy, "\n")
-cat("Merged output dir:   ", cna_out_dir, "\n")
+cat("Samples (ordered):      ", paste(sample_ids, collapse = " -> "), "\n")
+cat("Refined labels RDS:     ", transferred_labels_rds, "\n")
+cat("Run A (Glial) dir:      ", runA_out_dir, "\n")
+cat("Run B (TME) dir:        ", runB_out_dir, "\n")
 ```
 
 ---
 
 ## 3. Load & Merge 1 Mbp ATAC Count Matrices Across All 4 Samples + Attach Refined Labels
 
-For each sample (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`):
-1. Loads the cached 3,102-bin cell-by-bin `input.rds` from `./outputs/test_<samp>/AtaCNV/input.rds` (or builds it on-the-fly from `multiome_merged.rds` + `atac_fragments.tsv.gz` if not yet cached).
-2. Matches each sample's ATAC cell barcodes against the refined labels from Script `05` (`All_Samples_Transferred_Labels_Metadata.rds`), handling both exact barcode matches and sample-prefix harmonization cleanly.
-3. Merges all 4 matrices into a single `merged_count` matrix (`cells x 3,102 hg38 1 Mbp bins`) and constructs the joint `cell_info` metadata table with explicit **biological comparison groups**:
-   - `01_Cortex_Normal_Ref` (`GG001AC` Microglia / Endothelial / Vascular / Oligodendrocytes)
-   - `02_TumorResident_Normal` (`GG001IF` / `GG001AMY` / `GG001TB` Microglia / Endothelial / Vascular / Oligodendrocytes)
-   - `03_GG001AC_Query` (Cortex non-reference lineages: Neurons, Astrocytes, OPCs, etc.)
-   - `04_GG001IF_Query` (Interface query cells)
-   - `05_GG001AMY_Query` (Amygdala query cells)
-   - `06_GG001TB_Query` (Tumor Bulk query cells)
+Reuses each sample's cached 3,102-bin cell-by-bin `input.rds` (`./outputs/test_<samp>/AtaCNV/input.rds`), attaches Script `05` transferred cell-type annotations, and defines both the **Run A (Glial Lineage)** and **Run B (Microenvironment)** normal baselines strictly within Adjacent Cortex (`GG001AC`) so all `GG001IF`, `GG001AMY`, and `GG001TB` cells (including Tumor-Resident Normal cells) are held out as independent query/control observations.
 
 ```{r load_and_merge_4samples}
 data("bin_info_hg38", package = "AtaCNV")
 expected_bin_names <- AtaCNV::bin2str(bin_info_hg38)
 
-# 1. Load refined transferred labels from Script 05
 if (!file.exists(transferred_labels_rds)) {
   stop("Refined transferred labels RDS not found at:\n  ", transferred_labels_rds,
-       "\nPlease run 05_Reference_Mapping_Label_Transfer.Rmd first (or update 'transferred_labels_rds' in Chunk 2).")
+       "\nPlease run 05_Reference_Mapping_Label_Transfer.Rmd first.")
 }
 labels_df <- readRDS(transferred_labels_rds)
-cat("Loaded Script 05 transferred labels for", nrow(labels_df), "cells across samples:\n")
+cat("Loaded Script 05 transferred labels for", nrow(labels_df), "cells:\n")
 print(table(Sample = labels_df$source_sample_mapped))
 
-# Helper to strip sample prefixes (e.g., "GG001AC_AAAC..." -> "AAAC...") for robust matching
 strip_prefix <- function(bc, samp) {
   sub(paste0("^", samp, "[_#:-]"), "", bc)
 }
 
-# 2. Load (or build) each sample's 1 Mbp bin count matrix and match to refined labels
-count_list    <- list()
-meta_list     <- list()
+count_list <- list()
+meta_list  <- list()
 
 for (samp in sample_ids) {
   cat("\n--- Loading sample:", samp, "---\n")
-  samp_dir       <- per_sample_output_dirs[[samp]]
-  cached_in_rds  <- file.path(samp_dir, "AtaCNV", "input.rds")
+  samp_dir      <- per_sample_output_dirs[[samp]]
+  cached_in_rds <- file.path(samp_dir, "AtaCNV", "input.rds")
   
   if (file.exists(cached_in_rds)) {
     cat("  Reusing cached 1 Mbp count matrix:", cached_in_rds, "\n")
@@ -244,18 +248,14 @@ for (samp in sample_ids) {
       file.path(samp_dir, paste0(samp, "_multiome_merged.rds"))
     )
     rds_hit <- cand_rds[file.exists(cand_rds)][1]
-    if (is.na(rds_hit)) {
-      stop("Neither cached input.rds nor Multiome RDS found for sample: ", samp)
-    }
+    if (is.na(rds_hit)) stop("Neither cached input.rds nor Multiome RDS found for sample: ", samp)
     obj_s <- readRDS(rds_hit)
     DefaultAssay(obj_s) <- "ATAC"
     frag_list <- Fragments(obj_s[["ATAC"]])
     if (length(frag_list) == 0 || !file.exists(GetFragmentData(frag_list[[1]], slot = "path"))) {
       Fragments(obj_s[["ATAC"]]) <- NULL
       Fragments(obj_s[["ATAC"]]) <- CreateFragmentObject(
-        path  = per_sample_fragments[[samp]],
-        cells = colnames(obj_s),
-        validate.fragments = FALSE
+        path = per_sample_fragments[[samp]], cells = colnames(obj_s), validate.fragments = FALSE
       )
     }
     atacnv_bins_gr <- GenomicRanges::GRanges(
@@ -263,10 +263,7 @@ for (samp in sample_ids) {
       ranges   = IRanges::IRanges(start = bin_info_hg38$start + 1, end = bin_info_hg38$end)
     )
     fm <- Signac::FeatureMatrix(
-      fragments = Fragments(obj_s[["ATAC"]]),
-      features  = atacnv_bins_gr,
-      cells     = colnames(obj_s),
-      verbose   = FALSE
+      fragments = Fragments(obj_s[["ATAC"]]), features = atacnv_bins_gr, cells = colnames(obj_s), verbose = FALSE
     )
     mat_s <- t(as.matrix(fm[, colnames(obj_s), drop = FALSE]))
     colnames(mat_s) <- expected_bin_names
@@ -276,27 +273,20 @@ for (samp in sample_ids) {
     rm(obj_s, fm); gc(verbose = FALSE)
   }
   
-  # Standardize column names to AtaCNV's 3,102 hg38 bins
   if (ncol(mat_s) != length(expected_bin_names)) {
     stop("Sample ", samp, " count matrix has ", ncol(mat_s), " columns, expected ", length(expected_bin_names))
   }
   colnames(mat_s) <- expected_bin_names
   
-  # Match barcodes to Script 05 transferred labels for this sample
   sub_lab <- labels_df %>% dplyr::filter(source_sample_mapped == samp)
   atac_bc <- rownames(mat_s)
-  
-  # Try exact match first; if <50% match, match on prefix-stripped barcodes
   m_idx <- match(atac_bc, sub_lab$cell_id)
   if (mean(!is.na(m_idx)) < 0.50 && nrow(sub_lab) > 0) {
     m_idx <- match(strip_prefix(atac_bc, samp), strip_prefix(sub_lab$cell_id, samp))
   }
-  
-  n_matched <- sum(!is.na(m_idx))
   cat(sprintf("  Cells in ATAC matrix: %d | Matched to Script 05 labels: %d (%.1f%%)\n",
-              nrow(mat_s), n_matched, 100 * n_matched / nrow(mat_s)))
+              nrow(mat_s), sum(!is.na(m_idx)), 100 * mean(!is.na(m_idx))))
   
-  # Retain cells with valid matched labels (or keep all, marking unmatched as "Unannotated")
   matched_celltype <- rep("Unannotated", nrow(mat_s))
   matched_score    <- rep(NA_real_, nrow(mat_s))
   matched_lowconf  <- rep("Unannotated", nrow(mat_s))
@@ -308,30 +298,24 @@ for (samp in sample_ids) {
   matched_lowconf[ok]  <- as.character(sub_lab$low_confidence_flag[m_idx[ok]])
   matched_rna_id[ok]   <- as.character(sub_lab$cell_id[m_idx[ok]])
   
-  # Build guaranteed-unique merged row ID (using RNA/integrated cell_id if already unique across samples)
-  merged_id <- matched_rna_id
-  
   meta_s <- data.frame(
-    merged_cell_id    = merged_id,
-    atac_barcode      = atac_bc,
-    rna_cell_id       = matched_rna_id,
-    sample            = samp,
-    refined_celltype  = matched_celltype,
-    mapping_score     = matched_score,
-    low_conf_flag     = matched_lowconf,
-    stringsAsFactors  = FALSE
+    merged_cell_id   = matched_rna_id,
+    atac_barcode     = atac_bc,
+    rna_cell_id      = matched_rna_id,
+    sample           = samp,
+    refined_celltype = matched_celltype,
+    mapping_score    = matched_score,
+    low_conf_flag    = matched_lowconf,
+    stringsAsFactors = FALSE
   )
-  
-  rownames(mat_s) <- merged_id
+  rownames(mat_s) <- matched_rna_id
   count_list[[samp]] <- mat_s
   meta_list[[samp]]  <- meta_s
 }
 
-# 3. Row-bind all 4 sample matrices into one unified 4-sample patient matrix
 merged_meta  <- dplyr::bind_rows(meta_list)
 merged_count <- do.call(rbind, count_list)
 
-# If any cell_id was duplicated across samples (unprefixed raw barcodes), add "<sample>_" prefix cleanly
 if (any(duplicated(merged_meta$merged_cell_id))) {
   cat("Adding sample prefix to merged_cell_id to guarantee uniqueness across all 4 samples...\n")
   merged_meta$merged_cell_id <- paste0(merged_meta$sample, "_", merged_meta$atac_barcode)
@@ -340,234 +324,399 @@ if (any(duplicated(merged_meta$merged_cell_id))) {
 rownames(merged_meta) <- merged_meta$merged_cell_id
 rm(count_list, meta_list); gc(verbose = FALSE)
 
-# 4. Classify Normal-Lineage Microenvironment Cells vs Query Cells Across Regions
-pattern_regex <- paste(normal_celltype_patterns, collapse = "|")
-is_normal_lineage <- grepl(pattern_regex, tolower(merged_meta$refined_celltype)) &
-                     !grepl("\\bopc\\b", tolower(merged_meta$refined_celltype))
+# Sanity assertions before calling AtaCNV
+stopifnot(!any(is.na(merged_count)), !any(is.infinite(merged_count)))
+stopifnot(identical(rownames(merged_count), rownames(merged_meta)))
 
-merged_meta$sample <- factor(merged_meta$sample, levels = sample_ids)
-merged_meta$is_normal_lineage <- is_normal_lineage
+# Classify lineages for Dual-Baseline Architecture
+glial_regex <- paste(glial_baseline_patterns, collapse = "|")
+tme_regex   <- paste(tme_baseline_patterns, collapse = "|")
 
-# Define the 6 biological comparison groups (separating Cortex Normal from Tumor-Resident Normal!)
+is_glial_lineage <- grepl(glial_regex, tolower(merged_meta$refined_celltype))
+is_tme_lineage   <- grepl(tme_regex, tolower(merged_meta$refined_celltype)) &
+                    !grepl("\\bopc\\b", tolower(merged_meta$refined_celltype))
+
+# Run A normal reference: Adjacent Cortex (GG001AC) Astrocytes + OPCs + Tri-IPC
+is_runA_normal <- (merged_meta$sample == cortex_sample_id) & is_glial_lineage
+# Run B normal reference: Adjacent Cortex (GG001AC) Microglia + Vascular + Oligodendrocytes
+is_runB_normal <- (merged_meta$sample == cortex_sample_id) & is_tme_lineage
+
+stopifnot(sum(is_runA_normal) >= 30, sum(is_runB_normal) >= 30)
+
+merged_meta$sample           <- factor(merged_meta$sample, levels = sample_ids)
+merged_meta$is_glial_lineage <- is_glial_lineage
+merged_meta$is_tme_lineage   <- is_tme_lineage
+merged_meta$is_runA_normal   <- is_runA_normal
+merged_meta$is_runB_normal   <- is_runB_normal
+
+# Define 6 biological comparison groups (separating Cortex Normal from Tumor-Resident Normal!)
 merged_meta$bio_group <- dplyr::case_when(
-  merged_meta$sample == cortex_sample_id & is_normal_lineage ~ "01_Cortex_Normal_Ref",
-  merged_meta$sample != cortex_sample_id & is_normal_lineage ~ "02_TumorResident_Normal",
-  merged_meta$sample == "GG001AC"                            ~ "03_GG001AC_Query",
-  merged_meta$sample == "GG001IF"                            ~ "04_GG001IF_Query",
-  merged_meta$sample == "GG001AMY"                           ~ "05_GG001AMY_Query",
-  merged_meta$sample == "GG001TB"                            ~ "06_GG001TB_Query",
-  TRUE                                                       ~ paste0(merged_meta$sample, "_Query")
+  merged_meta$sample == cortex_sample_id & is_tme_lineage ~ "01_Cortex_TME_Normal",
+  merged_meta$sample != cortex_sample_id & is_tme_lineage ~ "02_TumorResident_TME_Normal",
+  merged_meta$sample == "GG001AC"                         ~ "03_GG001AC_Glia_Neurons",
+  merged_meta$sample == "GG001IF"                         ~ "04_GG001IF_Interface_Query",
+  merged_meta$sample == "GG001AMY"                        ~ "05_GG001AMY_Amygdala_Query",
+  merged_meta$sample == "GG001TB"                         ~ "06_GG001TB_TumorBody_Query",
+  TRUE                                                    ~ paste0(merged_meta$sample, "_Query")
 )
 merged_meta$bio_group <- factor(
   merged_meta$bio_group,
   levels = c(
-    "01_Cortex_Normal_Ref",
-    "02_TumorResident_Normal",
-    "03_GG001AC_Query",
-    "04_GG001IF_Query",
-    "05_GG001AMY_Query",
-    "06_GG001TB_Query"
+    "01_Cortex_TME_Normal",
+    "02_TumorResident_TME_Normal",
+    "03_GG001AC_Glia_Neurons",
+    "04_GG001IF_Interface_Query",
+    "05_GG001AMY_Amygdala_Query",
+    "06_GG001TB_TumorBody_Query"
   )
 )
 
-# Select diploid baseline cells for AtaCNV::normalize()
-if (baseline_strategy == "AC_normal_lineages") {
-  is_baseline_normal <- (merged_meta$sample == cortex_sample_id) & is_normal_lineage
-  if (sum(is_baseline_normal) < 50) {
-    warning("Fewer than 50 normal-lineage cells in ", cortex_sample_id,
-            "; expanding diploid baseline to normal-lineage cells across all 4 samples.")
-    is_baseline_normal <- is_normal_lineage
-  }
-} else {
-  is_baseline_normal <- is_normal_lineage
-}
-
-# Build AtaCNV cell_info matching XiDsLab/AtaCNV/tutorial.R
-# cluster = sample + refined_celltype so AtaCNV::CNV_score evaluates each region x cell type
 cell_info <- data.frame(
-  cluster           = paste0(merged_meta$sample, "__", merged_meta$refined_celltype),
-  bio_group         = as.character(merged_meta$bio_group),
-  sample            = as.character(merged_meta$sample),
-  refined_celltype  = merged_meta$refined_celltype,
-  is_normal_lineage = is_normal_lineage,
-  cell_type         = ifelse(is_baseline_normal, "normal", "tumor"),
-  row.names         = rownames(merged_meta),
-  stringsAsFactors  = FALSE
+  cluster          = paste0(merged_meta$sample, "__", merged_meta$refined_celltype),
+  bio_group        = as.character(merged_meta$bio_group),
+  sample           = as.character(merged_meta$sample),
+  refined_celltype = merged_meta$refined_celltype,
+  is_glial_lineage = is_glial_lineage,
+  is_tme_lineage   = is_tme_lineage,
+  is_runA_normal   = is_runA_normal,
+  is_runB_normal   = is_runB_normal,
+  row.names        = rownames(merged_meta),
+  stringsAsFactors = FALSE
 )
 
 cat("\n====================================================================\n")
-cat("MERGED 4-SAMPLE PATIENT MATRIX SUMMARY\n")
+cat("MERGED 4-SAMPLE DUAL-BASELINE SUMMARY\n")
 cat("====================================================================\n")
-cat("Dimensions (cells x 1 Mbp bins):", nrow(merged_count), "x", ncol(merged_count), "\n")
-cat("Diploid Baseline Reference Cells:", sum(cell_info$cell_type == "normal"),
-    sprintf("(strategy: %s)\n\n", baseline_strategy))
-print(table(Bio_Group = merged_meta$bio_group, Sample = merged_meta$sample))
+cat("Total cells x 1 Mbp bins:       ", nrow(merged_count), "x", ncol(merged_count), "\n")
+cat("Run A (GG001AC Glial Baseline): ", sum(is_runA_normal), "cells\n")
+print(table(RunA_Normal_Types = merged_meta$refined_celltype[is_runA_normal]))
+cat("\nRun B (GG001AC TME Baseline):   ", sum(is_runB_normal), "cells\n")
+print(table(RunB_Normal_Types = merged_meta$refined_celltype[is_runB_normal]))
 
-cat("\nNormal-Lineage Cell Types Identified (Cortex Ref vs Tumor-Resident Normal):\n")
-print(table(
-  Refined_CellType = merged_meta$refined_celltype[is_normal_lineage],
-  Sample           = merged_meta$sample[is_normal_lineage]
-))
-
-saveRDS(cell_info, file = paste0(cna_out_dir, "merged_cell_info.rds"))
+saveRDS(cell_info,   file = paste0(cna_out_dir, "merged_cell_info.rds"))
 saveRDS(merged_meta, file = paste0(cna_out_dir, "merged_meta.rds"))
 ```
 
 ---
 
-## 4. Module 1: Joint 4-Sample `AtaCNV::normalize()`
+## 4. Adopt #1 — Dual-Baseline `AtaCNV` Normalization & Joint Segmentation (Run A: Glial Lineage vs. Run B: Microenvironment)
 
-We run **`AtaCNV::normalize()`** once across all 4 merged samples simultaneously (`genome = "hg38"`, `mode = "normal cells"`, `gc_correction = TRUE`), normalizing every single cell from `GG001AC`, `GG001IF`, `GG001AMY`, and `GG001TB` against the exact same patient-matched diploid baseline.
+### Biological & Mathematical Rationale
+In scATAC-seq, the observed fragment count $Y_{i,b}$ in cell $i$ and 1 Mbp bin $b$ is the product of **true DNA copy number** $C_{i,b}$ and **lineage-specific chromatin openness** $E_{\text{lineage}(i), b}$:
+$$Y_{i,b} \propto C_{i,b} \cdot E_{\text{lineage}(i), b} \cdot \text{GC}_b \cdot \text{Depth}_i$$
+When we divide a glial/neuronal query cell by a diploid reference cell from a **different lineage** (e.g., Microglia in Run B), the resulting copy ratio retains the residual chromatin ratio:
+$$\hat{R}_{i,b}^{(\text{Run B})} \approx \frac{C_{i,b}}{2} \cdot \frac{E_{\text{glia/neuron}, b}}{E_{\text{microglia}, b}}$$
+Even in a purely diploid cortex (`GG001AC`), $\frac{E_{\text{neuron},b}}{E_{\text{microglia},b}} \neq 1$ produces systematic baseline offsets (`CNV_score` $\approx 0.0045$ in cortical excitatory neurons vs. `0.00066` in microglia). By running **Run A (Lineage-Matched `GG001AC` Astrocytes + OPCs)** alongside **Run B (`GG001AC` Microglia + Vascular + Oligodendrocytes)**:
+- For glial tumor candidates in `GG001TB`/`GG001IF`, $\frac{E_{\text{glia},b}}{E_{\text{glia},b}} \approx 1$ in **Run A**, eliminating lineage chromatin bias.
+- Any chromosomal gain/loss that is **concordant across both Run A and Run B** is a genuine DNA somatic CNA, whereas any chromosome that appears shifted **only in Run B** is flagged as a chromatin-accessibility lineage artifact!
 
-```{r atacnv_normalize_merged}
-norm_rds_path <- paste0(cna_out_dir, "merged_norm_re.rds")
-
-if (file.exists(norm_rds_path)) {
-  cat("Loading cached joint 4-sample norm_re from:", norm_rds_path, "\n")
-  norm_re <- readRDS(norm_rds_path)
-} else {
-  n_norm <- sum(cell_info$cell_type == "normal")
-  norm_mode <- if (n_norm >= 30) "normal cells" else "all cells"
-  cat(sprintf("Running joint 4-sample AtaCNV::normalize() (n_cells = %d, mode = '%s', n_baseline = %d)...\n",
-              nrow(merged_count), norm_mode, n_norm))
+```{r run_dual_baseline_atacnv}
+# Reusable helper to run (or reload cached) AtaCNV::normalize + AtaCNV::calculate_CNV
+run_atacnv_baseline <- function(run_label, normal_logical, out_dir,
+                                legacy_norm_rds = NULL, legacy_cnv_rds = NULL) {
+  norm_path <- paste0(out_dir, "norm_re.rds")
+  cnv_path  <- paste0(out_dir, "CNV_re.rds")
   
-  norm_re <- AtaCNV::normalize(
-    count         = merged_count,
-    genome        = "hg38",
-    mode          = norm_mode,
-    normal_cells  = if (norm_mode == "normal cells") (cell_info$cell_type == "normal") else "none",
-    cell_cluster  = cell_info$bio_group,
-    gc_correction = TRUE,
-    output_dir    = cna_out_dir,
-    output_name   = "merged_norm_re.rds"
-  )
+  # Automatically reuse earlier cached Run B files if present so we don't recompute Run B!
+  if (!file.exists(norm_path) && !is.null(legacy_norm_rds) && file.exists(legacy_norm_rds)) {
+    cat(sprintf("[%s] Reusing existing cached norm_re from: %s\n", run_label, legacy_norm_rds))
+    norm_re <- readRDS(legacy_norm_rds)
+  } else if (file.exists(norm_path)) {
+    cat(sprintf("[%s] Loading cached norm_re from: %s\n", run_label, norm_path))
+    norm_re <- readRDS(norm_path)
+  } else {
+    cat(sprintf("[%s] Running AtaCNV::normalize() (n_cells = %d, n_normal_ref = %d)...\n",
+                run_label, nrow(merged_count), sum(normal_logical)))
+    norm_re <- AtaCNV::normalize(
+      count         = merged_count,
+      genome        = "hg38",
+      mode          = "normal cells",
+      normal_cells  = normal_logical,
+      cell_cluster  = cell_info$bio_group,
+      gc_correction = TRUE,
+      output_dir    = out_dir,
+      output_name   = "norm_re.rds"
+    )
+  }
+  
+  if (!file.exists(cnv_path) && !is.null(legacy_cnv_rds) && file.exists(legacy_cnv_rds)) {
+    cat(sprintf("[%s] Reusing existing cached CNV_re from: %s\n", run_label, legacy_cnv_rds))
+    CNV_re <- readRDS(legacy_cnv_rds)
+  } else if (file.exists(cnv_path)) {
+    cat(sprintf("[%s] Loading cached CNV_re from: %s\n", run_label, cnv_path))
+    CNV_re <- readRDS(cnv_path)
+  } else {
+    ds_val <- if (nrow(norm_re$norm_count) > 1500) 1000 else 0
+    cat(sprintf("[%s] Running AtaCNV::calculate_CNV() (lambda = 5, downsample = %d)...\n",
+                run_label, ds_val))
+    CNV_re <- tryCatch({
+      AtaCNV::calculate_CNV(
+        norm_count  = norm_re$norm_count,
+        baseline    = norm_re$baseline,
+        lambda      = 5,
+        downsample  = ds_val,
+        output_dir  = out_dir,
+        output_name = "CNV_re.rds"
+      )
+    }, error = function(e) {
+      message(sprintf("[%s] MBICseq failed (%s); falling back to calculate_CNV_arm_level()...",
+                      run_label, e$message))
+      AtaCNV::calculate_CNV_arm_level(
+        norm_count  = norm_re$norm_count,
+        baseline    = if (is.matrix(norm_re$baseline)) colMeans(norm_re$baseline) else norm_re$baseline,
+        genome      = "hg38",
+        output_dir  = out_dir,
+        output_name = "CNV_re.rds"
+      )
+    })
+  }
+  
+  # Free large intermediate norm_count/baseline matrices immediately to keep RAM low
+  norm_cr <- norm_re$copy_ratio
+  rm(norm_re); gc(verbose = FALSE)
+  list(norm_copy_ratio = norm_cr, CNV_re = CNV_re)
 }
 
-kept_cells     <- rownames(norm_re$copy_ratio)
+# Execute Run A (Primary: Lineage-Matched Adjacent Cortex Astrocytes + OPCs)
+res_runA <- run_atacnv_baseline(
+  run_label      = "Run A (Glial Lineage)",
+  normal_logical = cell_info$is_runA_normal,
+  out_dir        = runA_out_dir
+)
+
+# Execute Run B (Sensitivity Check: Adjacent Cortex Microglia + Vascular + Oligodendrocytes)
+# Automatically reuses merged_norm_re.rds / merged_CNV_re.rds from your prior run!
+res_runB <- run_atacnv_baseline(
+  run_label       = "Run B (Microenvironment)",
+  normal_logical  = cell_info$is_runB_normal,
+  out_dir         = runB_out_dir,
+  legacy_norm_rds = paste0(cna_out_dir, "merged_norm_re.rds"),
+  legacy_cnv_rds  = paste0(cna_out_dir, "merged_CNV_re.rds")
+)
+
+# Free raw merged_count matrix from RAM now that both baselines are complete
+rm(merged_count); gc(verbose = FALSE)
+
+# Intersect cells and autosomal bins shared across Run A and Run B
+kept_cells <- intersect(rownames(res_runA$CNV_re$copy_ratio), rownames(res_runB$CNV_re$copy_ratio))
 cell_info_kept <- cell_info[kept_cells, , drop = FALSE]
 meta_kept      <- merged_meta[kept_cells, , drop = FALSE]
-cat("Cells retained after AtaCNV::normalize() filtering:", length(kept_cells), "/", nrow(merged_count), "\n")
-```
 
----
-
-## 5. Module 2: Joint 4-Sample `AtaCNV::calculate_CNV()` (`MBICseq` Segmentation)
-
-We run **`AtaCNV::calculate_CNV()`** jointly across all 4 samples (`downsample = 1000` for fast multi-sample `MBICseq` breakpoint discovery, then computing segmented copy ratios across **100% of cells** on those exact shared breakpoints).
-
-```{r atacnv_segment_merged}
-cnv_rds_path <- paste0(cna_out_dir, "merged_CNV_re.rds")
-
-if (file.exists(cnv_rds_path)) {
-  cat("Loading cached joint 4-sample CNV_re from:", cnv_rds_path, "\n")
-  CNV_re <- readRDS(cnv_rds_path)
-} else {
-  ds_val <- if (nrow(norm_re$norm_count) > 1500) 1000 else 0
-  cat(sprintf("Running joint 4-sample AtaCNV::calculate_CNV() (downsample = %d for MBICseq breakpoints)...\n",
-              ds_val))
-  
-  CNV_re <- tryCatch({
-    AtaCNV::calculate_CNV(
-      norm_count  = norm_re$norm_count,
-      baseline    = norm_re$baseline,
-      lambda      = 5,
-      downsample  = ds_val,
-      output_dir  = cna_out_dir,
-      output_name = "merged_CNV_re.rds"
-    )
-  }, error = function(e) {
-    message("Note: MBICseq binary execution failed (", e$message,
-            "); running AtaCNV::calculate_CNV_arm_level() instead...")
-    AtaCNV::calculate_CNV_arm_level(
-      norm_count  = norm_re$norm_count,
-      baseline    = if (is.matrix(norm_re$baseline)) colMeans(norm_re$baseline) else norm_re$baseline,
-      genome      = "hg38",
-      output_dir  = cna_out_dir,
-      output_name = "merged_CNV_re.rds"
-    )
-  })
-}
-
-# Re-align kept_cells to CNV_re$copy_ratio
-kept_cells     <- rownames(CNV_re$copy_ratio)
-cell_info_kept <- cell_info[kept_cells, , drop = FALSE]
-meta_kept      <- merged_meta[kept_cells, , drop = FALSE]
-```
-
----
-
-## 6. Module 3: Compute CNV Burdens, Call `"tumor_cell"` vs `"normal_cell"`, & Compare Regional Proportions
-
-Using the joint segmented autosomal copy ratios (`CNV_re$copy_ratio`, `chr1`–`chr22`):
-1. Computes **`AtaCNV::CNV_score()`** per `(Sample x Refined_CellType)` and per `bio_group`.
-2. Computes single-cell autosomal CNV burden (`cell_cnv_burden` = mean squared deviation from `1.0`).
-3. Sets the empirical diploid threshold (`burden_cutoff`) at the **95th percentile of `01_Cortex_Normal_Ref` (`GG001AC` normal-lineage cells)**.
-4. Classifies every cell across all 4 samples (including evaluating **Tumor-Resident Normal cells** independently as a negative control!) and quantifies the **exact percentage of `"tumor_cell"` in `GG001AC`, `GG001IF`, `GG001AMY`, and `GG001TB`**.
-
-```{r score_and_compare_regions, fig.width=16, fig.height=10}
-# 1. Cluster-level CNV burden (exact AtaCNV::CNV_score formula, with drop = FALSE so 1-cell clusters don't crash)
-bins_seg       <- AtaCNV::str2bin(colnames(CNV_re$copy_ratio))
+bins_A <- AtaCNV::str2bin(colnames(res_runA$CNV_re$copy_ratio))
+bins_B <- AtaCNV::str2bin(colnames(res_runB$CNV_re$copy_ratio))
+shared_bins <- intersect(colnames(res_runA$CNV_re$copy_ratio), colnames(res_runB$CNV_re$copy_ratio))
+bins_seg <- AtaCNV::str2bin(shared_bins)
 autosomal_mask <- !(bins_seg$chr %in% c("chrX", "chrY"))
-auto_cr_mat    <- CNV_re$copy_ratio[, autosomal_mask, drop = FALSE]
+auto_bins <- shared_bins[autosomal_mask]
+bins_auto <- bins_seg[autosomal_mask, , drop = FALSE]
 
-cluster_cnv_scores <- numeric(nrow(auto_cr_mat))
-names(cluster_cnv_scores) <- kept_cells
+cr_runA <- res_runA$CNV_re$copy_ratio[kept_cells, auto_bins, drop = FALSE]
+cr_runB <- res_runB$CNV_re$copy_ratio[kept_cells, auto_bins, drop = FALSE]
+
+cat(sprintf("\nAligned Run A and Run B on %d shared cells and %d shared autosomal 1 Mbp bins.\n",
+            length(kept_cells), length(auto_bins)))
+```
+
+---
+
+## 5. Adopt #1, #2 & #3 — Dual-Baseline Concordance, `GG001TB` Profile Correlation & CNA-Quiet Guardrail
+
+### Biological & Mathematical Rationale
+1. **Run A vs. Run B Concordance (`r_pearson`, `r_spearman` & Artifact Flagging):**
+   - Computes per-cell autosomal CNA burden for both Run A ($\text{Burden}_i^{(A)} = \frac{1}{B}\sum_b (R_{i,b}^{(A)} - 1)^2$) and Run B ($\text{Burden}_i^{(B)}$) and evaluates their correlation across all cells and within `GG001TB`.
+   - For each chromosome `chr1`–`chr22` in `GG001TB`, compares mean copy ratio in Run A vs. Run B. A chromosome altered by $> 0.08$ in Run B while staying diploid ($\le 0.05$) in Run A is flagged as a **Run-B-only chromatin-accessibility artifact**.
+2. **Clonal Profile Correlation (`tumor_profile_cor` — Adopt #2):**
+   - A scalar burden threshold alone (`Burden > cutoff`) cannot distinguish **coherent clonal CNAs** from **random single-cell noise or neuronal chromatin offsets** (which caused `21.3%` of healthy `GG001AC` cells to be flagged in single-baseline Run B!).
+   - We therefore construct the **consensus `GG001TB` tumor log2 copy-ratio vector** $\bar{v}_{\text{TB}}$ from high-burden glial/query anchor cells in `GG001TB` (cells exceeding the 99th percentile of `GG001AC` glial reference controls, or top 10% of `GG001TB` glial cells if sparse) and compute each cell's Pearson profile correlation:
+     $$r_i = \text{cor}\!\left(\log_2 R_{i,\cdot}^{(A)},\; \bar{v}_{\text{TB}}\right)$$
+   - Random dropout noise has expected correlation $E[r_i] = 0$. Requiring a cell to pass **both** `cna_burden_runA > burden_cutoff_runA` **and** `tumor_profile_cor > min_profile_cor` (`0.35`) cleanly separates **true clonal tumor cells** (in `GG001TB` and in the anatomically intermediate `GG001IF` Interface region) from noisy diploid cells!
+3. **CNA-Quiet Ganglioglioma Guardrail (Adopt #3):**
+   - Approximately **40–50% of WHO Grade 1 Gangliogliomas are copy-number quiet** (driven by somatic *BRAF* p.V600E point mutations on a near-diploid genome).
+   - We run a one-sided Wilcoxon rank-sum test comparing `GG001TB` glial query cells against `GG001AC` diploid glial controls, and check the maximum chromosome-wide shift in `GG001TB` ($\max_{c} |\bar{R}_{\text{TB},c}^{(A)} - 1.0|$). If `GG001TB` shows no statistically and biologically meaningful elevation ($\text{fold ratio} < 1.15$ or $\max |\Delta \text{chr}| < 0.08$), a prominent **`CNA-QUIET GUARDRAIL WARNING`** is emitted recommending orthogonal *BRAF* V600E BAM genotyping, `InferCNV`, or allele-specific `Numbat`.
+
+```{r dual_concordance_profile_cor_and_guardrail, fig.width=16, fig.height=11}
+# ------------------------------------------------------------------------------
+# 1. Compute Single-Cell & Cluster-Level Autosomal CNA Burdens (Run A & Run B)
+# ------------------------------------------------------------------------------
+cna_burden_runA <- rowMeans((cr_runA - 1)^2, na.rm = TRUE)
+cna_burden_runB <- rowMeans((cr_runB - 1)^2, na.rm = TRUE)
+
+# Safe cluster-level CNV_score (exact AtaCNV::CNV_score formula with drop = FALSE)
+cluster_cnv_score_runA <- numeric(length(kept_cells))
+names(cluster_cnv_score_runA) <- kept_cells
 for (cl in unique(cell_info_kept$cluster)) {
   f <- cell_info_kept$cluster == cl
-  cl_means <- colMeans(auto_cr_mat[f, , drop = FALSE], na.rm = TRUE)
-  cluster_cnv_scores[f] <- mean((cl_means - 1)^2, na.rm = TRUE)
+  cl_means <- colMeans(cr_runA[f, , drop = FALSE], na.rm = TRUE)
+  cluster_cnv_score_runA[f] <- mean((cl_means - 1)^2, na.rm = TRUE)
 }
 
-# 2. Single-cell autosomal CNV burden (chr1-chr22)
-cell_cnv_burden <- rowMeans((auto_cr_mat - 1)^2, na.rm = TRUE)
+# ------------------------------------------------------------------------------
+# 2. Dual-Baseline Concordance Check (Run A vs. Run B)
+# ------------------------------------------------------------------------------
+cor_all_pearson  <- cor(cna_burden_runA, cna_burden_runB, method = "pearson",  use = "complete.obs")
+cor_all_spearman <- cor(cna_burden_runA, cna_burden_runB, method = "spearman", use = "complete.obs")
 
-# 3. Empirical 95th-percentile diploid threshold from Cortex Normal Reference cells
-baseline_mask <- cell_info_kept$cell_type == "normal"
-burden_cutoff <- as.numeric(quantile(cell_cnv_burden[baseline_mask], probs = 0.95, na.rm = TRUE))
-cat(sprintf("\nEmpirical 95%% Cortex Normal Reference CNV burden cutoff: %.5f (n_ref = %d cells)\n",
-            burden_cutoff, sum(baseline_mask)))
+tb_query_mask <- (meta_kept$sample == tumor_sample_id) & (!meta_kept$is_tme_lineage)
+cor_tb_pearson  <- cor(cna_burden_runA[tb_query_mask], cna_burden_runB[tb_query_mask], method = "pearson",  use = "complete.obs")
+cor_tb_spearman <- cor(cna_burden_runA[tb_query_mask], cna_burden_runB[tb_query_mask], method = "spearman", use = "complete.obs")
 
-# 4. Classify "tumor_cell" vs "normal_cell"
-# Note: Tumor-Resident Normal cells are scored here too so we can verify their false-positive rate (~5% expected)!
-is_above_cutoff <- cell_cnv_burden > burden_cutoff
-# For biological label, baseline reference cells stay "normal_cell"; query cells > cutoff become "tumor_cell"
-is_mutated_tumor <- is_above_cutoff & (!cell_info_kept$is_normal_lineage)
-tumor_label_vec  <- ifelse(is_mutated_tumor, "tumor_cell", "normal_cell")
+cat("====================================================================\n")
+cat("ADOPT #1 — DUAL-BASELINE CONCORDANCE (Run A Glial vs Run B TME)\n")
+cat("====================================================================\n")
+cat(sprintf("All 4 Samples  | Pearson r = %.3f | Spearman rho = %.3f\n", cor_all_pearson, cor_all_spearman))
+cat(sprintf("GG001TB Query  | Pearson r = %.3f | Spearman rho = %.3f\n", cor_tb_pearson, cor_tb_spearman))
+
+# Chromosome-by-chromosome artifact detection in GG001TB (Run A vs Run B)
+chr_levels <- paste0("chr", 1:22)
+chr_concordance_df <- lapply(chr_levels, function(ch) {
+  idx <- which(bins_auto$chr == ch)
+  mean_A_tb <- mean(cr_runA[tb_query_mask, idx, drop = FALSE], na.rm = TRUE)
+  mean_B_tb <- mean(cr_runB[tb_query_mask, idx, drop = FALSE], na.rm = TRUE)
+  mean_A_ac <- mean(cr_runA[meta_kept$is_runA_normal, idx, drop = FALSE], na.rm = TRUE)
+  mean_B_ac <- mean(cr_runB[meta_kept$is_runB_normal, idx, drop = FALSE], na.rm = TRUE)
+  
+  dev_A <- abs(mean_A_tb - 1.0)
+  dev_B <- abs(mean_B_tb - 1.0)
+  status <- dplyr::case_when(
+    dev_A >= 0.08 & dev_B >= 0.08 & sign(mean_A_tb - 1) == sign(mean_B_tb - 1) ~ "Concordant_True_CNA",
+    dev_B >= 0.08 & dev_A <  0.05                                               ~ "RunB_Chromatin_Artifact",
+    dev_A >= 0.08 & dev_B <  0.05                                               ~ "RunA_Only_Shift",
+    TRUE                                                                        ~ "Diploid_Neutral"
+  )
+  data.frame(
+    Chromosome     = ch,
+    Mean_TB_RunA   = mean_A_tb,
+    Mean_TB_RunB   = mean_B_tb,
+    Delta_B_minus_A = mean_B_tb - mean_A_tb,
+    Mean_ACref_RunA = mean_A_ac,
+    Mean_ACref_RunB = mean_B_ac,
+    Classification = status,
+    stringsAsFactors = FALSE
+  )
+}) %>% dplyr::bind_rows()
+
+write.csv(chr_concordance_df, file = paste0(cna_out_dir, "DualBaseline_Chromosome_Concordance.csv"), row.names = FALSE)
+flagged_artifacts <- chr_concordance_df$Chromosome[chr_concordance_df$Classification == "RunB_Chromatin_Artifact"]
+concordant_cnas   <- chr_concordance_df$Chromosome[chr_concordance_df$Classification == "Concordant_True_CNA"]
+
+cat("Concordant somatic CNA chromosomes (Run A & Run B):",
+    if (length(concordant_cnas) > 0) paste(concordant_cnas, collapse = ", ") else "None (>= 0.08 shift)", "\n")
+cat("Flagged Run-B-only chromatin artifacts:            ",
+    if (length(flagged_artifacts) > 0) paste(flagged_artifacts, collapse = ", ") else "None", "\n\n")
+
+# ------------------------------------------------------------------------------
+# 3. Empirical Diploid Thresholds (Run A Glial Reference in GG001AC) & Consensus TB Profile (Adopt #2)
+# ------------------------------------------------------------------------------
+runA_ref_mask     <- meta_kept$is_runA_normal
+burden_cutoff_95  <- as.numeric(quantile(cna_burden_runA[runA_ref_mask], probs = ref_burden_quantile, na.rm = TRUE))
+burden_cutoff_99  <- as.numeric(quantile(cna_burden_runA[runA_ref_mask], probs = tb_anchor_quantile,  na.rm = TRUE))
+
+cat(sprintf("Run A (GG001AC Glial Ref, n = %d) Burden Cutoffs | 95th pct = %.5f | 99th pct = %.5f\n",
+            sum(runA_ref_mask), burden_cutoff_95, burden_cutoff_99))
+
+# Select high-confidence GG001TB anchor cells (glial/query cells > 99th pct of AC glial ref;
+# fallback to top 10% highest-burden GG001TB glial cells if fewer than 30 exceed 99th pct)
+tb_glial_idx <- which(meta_kept$sample == tumor_sample_id & meta_kept$is_glial_lineage)
+if (length(tb_glial_idx) < 30) tb_glial_idx <- which(tb_query_mask)
+
+tb_anchor_idx <- tb_glial_idx[cna_burden_runA[tb_glial_idx] > burden_cutoff_99]
+if (length(tb_anchor_idx) < 30) {
+  top_n <- max(30, floor(0.10 * length(tb_glial_idx)))
+  tb_anchor_idx <- tb_glial_idx[order(cna_burden_runA[tb_glial_idx], decreasing = TRUE)[seq_len(min(top_n, length(tb_glial_idx)))]]
+  cat(sprintf("Note: Fewer than 30 GG001TB cells exceeded 99th pct; using top %d GG001TB glial cells as consensus profile anchor.\n",
+              length(tb_anchor_idx)))
+} else {
+  cat(sprintf("Identified %d high-confidence GG001TB anchor cells (> 99th pct of GG001AC Glial Ref).\n",
+              length(tb_anchor_idx)))
+}
+
+# Build consensus log2(copy_ratio) autosomal profile from GG001TB anchor cells
+log2_cr_runA <- log2(pmax(cr_runA, 0.1))
+tb_consensus_profile <- colMeans(log2_cr_runA[tb_anchor_idx, , drop = FALSE], na.rm = TRUE)
+
+# Vectorized Pearson correlation of every cell's autosomal log2 profile against tb_consensus_profile
+# (Handles flat zero-variance diploid cells cleanly -> cor = 0)
+tb_centered <- tb_consensus_profile - mean(tb_consensus_profile, na.rm = TRUE)
+tb_norm     <- sqrt(sum(tb_centered^2, na.rm = TRUE))
+
+cell_centered <- sweep(log2_cr_runA, 1, rowMeans(log2_cr_runA, na.rm = TRUE), "-")
+cell_norms    <- sqrt(rowSums(cell_centered^2, na.rm = TRUE))
+
+tumor_profile_cor <- if (tb_norm > 1e-8) {
+  as.numeric((cell_centered %*% tb_centered) / pmax(cell_norms * tb_norm, 1e-12))
+} else {
+  rep(0, nrow(log2_cr_runA))
+}
+tumor_profile_cor[is.na(tumor_profile_cor) | cell_norms < 1e-8] <- 0
+names(tumor_profile_cor) <- kept_cells
+
+# ------------------------------------------------------------------------------
+# 4. Automatic CNA-Quiet Ganglioglioma Guardrail (Adopt #3)
+# ------------------------------------------------------------------------------
+ac_glial_burdens <- cna_burden_runA[runA_ref_mask]
+tb_glial_burdens <- cna_burden_runA[tb_glial_idx]
+
+wilcox_tb_vs_ac  <- wilcox.test(tb_glial_burdens, ac_glial_burdens, alternative = "greater")
+median_ratio_tb  <- median(tb_glial_burdens, na.rm = TRUE) / max(median(ac_glial_burdens, na.rm = TRUE), 1e-6)
+max_chr_shift_tb <- max(abs(chr_concordance_df$Mean_TB_RunA - 1.0), na.rm = TRUE)
+top_chr_tb       <- chr_concordance_df$Chromosome[which.max(abs(chr_concordance_df$Mean_TB_RunA - 1.0))]
+
+is_cna_quiet <- (wilcox_tb_vs_ac$p.value > 0.01) || (median_ratio_tb < 1.15 && max_chr_shift_tb < 0.08)
+
+cat("\n====================================================================\n")
+cat("ADOPT #3 — CNA-QUIET GANGLIOGLIOMA GUARDRAIL CHECK\n")
+cat("====================================================================\n")
+cat(sprintf("GG001TB Glial Median Burden: %.5f | GG001AC Glial Ref Median: %.5f (Ratio = %.2fx)\n",
+            median(tb_glial_burdens, na.rm = TRUE), median(ac_glial_burdens, na.rm = TRUE), median_ratio_tb))
+cat(sprintf("One-sided Wilcoxon p-value (TB > AC): %.3e\n", wilcox_tb_vs_ac$p.value))
+cat(sprintf("Max autosomal chromosome shift in GG001TB (Run A): %.3f (%s)\n", max_chr_shift_tb, top_chr_tb))
+
+if (is_cna_quiet) {
+  warning(
+    "\n[CNA-QUIET GUARDRAIL WARNING]\n",
+    "GG001TB glial CNA burden does NOT substantially exceed Adjacent Cortex (GG001AC) diploid glial controls ",
+    sprintf("(median ratio = %.2fx, max chr shift = %.3f on %s).\n", median_ratio_tb, max_chr_shift_tb, top_chr_tb),
+    "~40-50% of WHO Grade 1 Gangliogliomas are copy-number quiet (diploid BRAF p.V600E-driven tumors).\n",
+    "RECOMMENDATION: Do NOT rely on ATAC-CNA alone to label tumor cells in a CNA-quiet tumor; ",
+    "validate with InferCNV (GEX), BRAF p.V600E BAM genotyping (VarTrix/SComatic), or allele-specific Numbat!\n"
+  )
+} else {
+  cat("PASS: GG001TB exhibits statistically and biologically elevated somatic CNA signal above GG001AC controls.\n")
+}
+
+# ------------------------------------------------------------------------------
+# 5. Dual-Criteria Tumor Cell Classification (Burden > 95% Ref AND Profile Cor > 0.35)
+# ------------------------------------------------------------------------------
+is_high_burden_runA <- cna_burden_runA > burden_cutoff_95
+is_cor_positive     <- tumor_profile_cor > min_profile_cor
+is_mutated_tumor    <- is_high_burden_runA & is_cor_positive & (!meta_kept$is_tme_lineage) & (!runA_ref_mask)
+
+tumor_label_vec <- ifelse(is_mutated_tumor, "tumor_cell", "normal_cell")
 names(tumor_label_vec) <- kept_cells
 
-# Also track raw threshold crossing (including Tumor-Resident Normal negative control)
-raw_high_cnv_vec <- ifelse(is_above_cutoff, "High_CNV (>95% Ref)", "Diploid (<=95% Ref)")
-
-# 5. Subclone clustering within putative "tumor_cell" nuclei across the 4-sample cohort
+# Subclone clustering within high-confidence "tumor_cell" nuclei (using Run A log profiles)
 subclone_vec <- rep("normal_cell", length(kept_cells))
 names(subclone_vec) <- kept_cells
 tumor_barcodes <- kept_cells[is_mutated_tumor]
 
 if (length(tumor_barcodes) >= 10) {
-  n_subclones <- min(4, max(2, floor(length(tumor_barcodes) / 150)))
-  tumor_cr_mat <- log(CNV_re$copy_ratio[tumor_barcodes, autosomal_mask, drop = FALSE] + 0.01)
-  # Use fast Ward clustering on top 30 PCs if > 3,000 tumor cells
+  n_subclones  <- min(4, max(2, floor(length(tumor_barcodes) / 150)))
+  tumor_cr_mat <- log(cr_runA[tumor_barcodes, , drop = FALSE] + 0.01)
   if (nrow(tumor_cr_mat) > 3000) {
     pc_mat <- irlba::prcomp_irlba(tumor_cr_mat, n = min(30, ncol(tumor_cr_mat) - 1))$x
     hc_tum <- hclust(parallelDist::parallelDist(pc_mat), method = "ward.D2")
   } else {
     hc_tum <- hclust(dist(tumor_cr_mat), method = "ward.D2")
   }
-  cl_ids <- cutree(hc_tum, k = n_subclones)
-  subclone_vec[tumor_barcodes] <- paste0("tumor_clone_", cl_ids)
+  subclone_vec[tumor_barcodes] <- paste0("tumor_clone_", cutree(hc_tum, k = n_subclones))
 } else if (length(tumor_barcodes) > 0) {
   subclone_vec[tumor_barcodes] <- "tumor_clone_1"
 }
 
-# Chromosome 7 segmented copy ratio (BRAF locus)
-chr7_cols <- bins_seg$chr == "chr7"
-chr7_ratio_vec <- if (any(chr7_cols)) {
-  rowMeans(CNV_re$copy_ratio[kept_cells, chr7_cols, drop = FALSE], na.rm = TRUE)
-} else {
-  rep(NA_real_, length(kept_cells))
-}
+chr7_idx <- which(bins_auto$chr == "chr7")
+chr7_ratio_runA <- rowMeans(cr_runA[, chr7_idx, drop = FALSE], na.rm = TRUE)
 
-# Build comprehensive per-cell joint results table
+# Assemble master per-cell TSV/RDS output (ready to merge into Seurat & cross with InferCNV)
 joint_cna_df <- data.frame(
   merged_cell_id       = kept_cells,
   rna_cell_id          = meta_kept$rna_cell_id,
@@ -575,134 +724,227 @@ joint_cna_df <- data.frame(
   sample               = factor(meta_kept$sample, levels = sample_ids),
   bio_group            = meta_kept$bio_group,
   refined_celltype     = meta_kept$refined_celltype,
-  is_normal_lineage    = meta_kept$is_normal_lineage,
-  AtaCNV_baseline_ref  = baseline_mask,
+  is_glial_lineage     = meta_kept$is_glial_lineage,
+  is_tme_lineage       = meta_kept$is_tme_lineage,
+  cna_burden_runA      = as.numeric(cna_burden_runA[kept_cells]),
+  cna_burden_runB      = as.numeric(cna_burden_runB[kept_cells]),
+  tumor_profile_cor    = as.numeric(tumor_profile_cor[kept_cells]),
+  AtaCNV_cluster_score = as.numeric(cluster_cnv_score_runA[kept_cells]),
+  AtaCNV_chr7_ratio    = as.numeric(chr7_ratio_runA[kept_cells]),
   AtaCNV_tumor_label   = factor(tumor_label_vec, levels = c("normal_cell", "tumor_cell")),
-  AtaCNV_raw_high_cnv  = raw_high_cnv_vec,
   AtaCNV_subclone      = subclone_vec,
-  AtaCNV_cluster_score = as.numeric(cluster_cnv_scores[kept_cells]),
-  AtaCNV_cell_burden   = as.numeric(cell_cnv_burden[kept_cells]),
-  AtaCNV_chr7_ratio    = as.numeric(chr7_ratio_vec),
   stringsAsFactors     = FALSE
 )
 
-write.csv(joint_cna_df, file = paste0(cna_out_dir, "Merged_4Samples_AtaCNV_cell_results.csv"), row.names = FALSE)
-saveRDS(joint_cna_df, file = paste0(cna_out_dir, "Merged_4Samples_AtaCNV_cell_results.rds"))
+write.table(joint_cna_df, file = paste0(cna_out_dir, "03_cell_cna_calls.tsv"), sep = "\t", quote = FALSE, row.names = FALSE)
+write.csv(joint_cna_df,   file = paste0(cna_out_dir, "Merged_4Samples_AtaCNV_cell_results.csv"), row.names = FALSE)
+saveRDS(joint_cna_df,     file = paste0(cna_out_dir, "Merged_4Samples_AtaCNV_cell_results.rds"))
 
-# 6. Quantify Tumor Cell Proportions Across Samples (AC -> IF -> AMY -> TB)
+# ------------------------------------------------------------------------------
+# 6. Quantify Regional Tumor Proportions (Adjacent Cortex -> Interface -> Amygdala -> Tumor Body)
+# ------------------------------------------------------------------------------
 sample_prop_summary <- joint_cna_df %>%
   dplyr::group_by(sample) %>%
   dplyr::summarise(
-    total_cells            = dplyr::n(),
-    n_normal_lineage       = sum(is_normal_lineage),
-    pct_normal_high_cnv    = 100 * mean(AtaCNV_raw_high_cnv[is_normal_lineage] == "High_CNV (>95% Ref)"),
-    n_query_cells          = sum(!is_normal_lineage),
-    n_tumor_cells          = sum(AtaCNV_tumor_label == "tumor_cell"),
-    pct_tumor_of_all       = 100 * mean(AtaCNV_tumor_label == "tumor_cell"),
-    pct_tumor_of_query     = 100 * sum(AtaCNV_tumor_label == "tumor_cell") / pmax(sum(!is_normal_lineage), 1),
-    median_burden_all      = median(AtaCNV_cell_burden, na.rm = TRUE),
-    median_burden_query    = median(AtaCNV_cell_burden[!is_normal_lineage], na.rm = TRUE),
-    median_burden_normlin  = median(AtaCNV_cell_burden[is_normal_lineage], na.rm = TRUE),
-    .groups                = "drop"
+    total_cells          = dplyr::n(),
+    n_tme_normal         = sum(is_tme_lineage),
+    pct_tme_dual_fp      = 100 * mean((cna_burden_runA[is_tme_lineage] > burden_cutoff_95) &
+                                      (tumor_profile_cor[is_tme_lineage] > min_profile_cor)),
+    n_tumor_cells        = sum(AtaCNV_tumor_label == "tumor_cell"),
+    pct_tumor_of_all     = 100 * mean(AtaCNV_tumor_label == "tumor_cell"),
+    pct_tumor_of_glia    = 100 * sum(AtaCNV_tumor_label == "tumor_cell" & is_glial_lineage) / pmax(sum(is_glial_lineage), 1),
+    median_burden_runA   = median(cna_burden_runA, na.rm = TRUE),
+    median_burden_runB   = median(cna_burden_runB, na.rm = TRUE),
+    median_profile_cor   = median(tumor_profile_cor, na.rm = TRUE),
+    .groups              = "drop"
   )
 
 write.csv(sample_prop_summary, file = paste0(cna_out_dir, "Sample_Tumor_Proportions_Summary.csv"), row.names = FALSE)
 knitr::kable(
   sample_prop_summary,
-  digits  = 3,
-  caption = "Putative Neoplastic ('tumor_cell') Proportions & Negative-Control Normal-Lineage Check Across Samples"
+  digits  = 4,
+  caption = "Dual-Baseline (Run A Glial) + Profile-Correlation Tumor Proportions Across Patient GG001 Regions"
 )
 
-# 7. Plot Regional Tumor Proportions & Burden Comparison (Cortex Normal vs Tumor-Resident Normal vs Regional Query)
+# Visualizations: Regional Proportions + Burden vs Profile Correlation Diagnostic Scatter
+sample_cols <- c("GG001AC" = "#4DAF4A", "GG001IF" = "#FF7F00", "GG001AMY" = "#984EA3", "GG001TB" = "#E41A1C")
+
 p_prop_bar <- ggplot(sample_prop_summary, aes(x = sample, y = pct_tumor_of_all, fill = sample)) +
   geom_col(color = "grey25", width = 0.65) +
   geom_text(
     aes(label = sprintf("%.1f%%\n(%d / %d)", pct_tumor_of_all, n_tumor_cells, total_cells)),
-    vjust = -0.25, size = 3.5, fontface = "bold"
+    vjust = -0.25, size = 3.4, fontface = "bold"
   ) +
-  scale_fill_manual(values = c("GG001AC" = "#4DAF4A", "GG001IF" = "#FF7F00", "GG001AMY" = "#984EA3", "GG001TB" = "#E41A1C")) +
-  scale_y_continuous(limits = c(0, max(sample_prop_summary$pct_tumor_of_all) * 1.25 + 5)) +
+  scale_fill_manual(values = sample_cols) +
+  scale_y_continuous(limits = c(0, max(sample_prop_summary$pct_tumor_of_all) * 1.28 + 3)) +
   labs(
-    title    = "Proportion of Putative Tumoral Cells ('tumor_cell') per Sample Region",
-    subtitle = "Expected Gradient: Adjacent Cortex (AC) < Interface (IF) < Tumor Bulk (TB)",
-    x        = "Sample Region",
+    title    = "Putative Tumoral Cells ('tumor_cell') per Region (Run A Burden + TB Profile Correlation)",
+    subtitle = sprintf("Criteria: Burden_RunA > %.4f (95%% AC Glial Ref) AND Profile Cor > %.2f", burden_cutoff_95, min_profile_cor),
+    x        = "Anatomical Region",
     y        = "Putative Tumoral Cells (% of Total Nuclei)"
   ) +
   theme_bw(base_size = 11) +
   theme(legend.position = "none", plot.title = element_text(face = "bold"))
 
-# Stacked bar: Normal vs Tumor proportions per sample
-stack_df <- joint_cna_df %>%
-  dplyr::count(sample, AtaCNV_tumor_label) %>%
-  dplyr::group_by(sample) %>%
-  dplyr::mutate(pct = 100 * n / sum(n)) %>%
-  dplyr::ungroup()
-
-p_prop_stack <- ggplot(stack_df, aes(x = sample, y = pct, fill = AtaCNV_tumor_label)) +
-  geom_col(color = "grey25", width = 0.65) +
-  scale_fill_manual(values = c("normal_cell" = "grey80", "tumor_cell" = "#E41A1C"), name = "AtaCNV Call") +
+# Diagnostic scatter: Run A Burden vs. Consensus TB Profile Correlation (faceted by sample)
+set.seed(42)
+scat_df <- if (nrow(joint_cna_df) > 12000) joint_cna_df[sample(nrow(joint_cna_df), 12000), ] else joint_cna_df
+p_cor_scatter <- ggplot(scat_df, aes(x = cna_burden_runA, y = tumor_profile_cor, color = AtaCNV_tumor_label)) +
+  geom_point(size = 0.5, alpha = 0.5) +
+  geom_vline(xintercept = burden_cutoff_95, linetype = "dashed", color = "grey30") +
+  geom_hline(yintercept = min_profile_cor,  linetype = "dashed", color = "grey30") +
+  facet_wrap(~ sample, ncol = 4) +
+  scale_color_manual(values = c("normal_cell" = "grey70", "tumor_cell" = "#E41A1C"), name = "Dual-Criteria Call") +
+  coord_cartesian(xlim = c(0, quantile(joint_cna_df$cna_burden_runA, 0.995, na.rm = TRUE)), ylim = c(-0.8, 1.0)) +
   labs(
-    title = "Composition: Diploid Normal vs Putative Tumor Cells",
-    x     = "Sample Region",
-    y     = "Percentage of Nuclei (%)"
+    title    = "Adopt #2 Diagnostic: Run A CNA Burden vs. Correlation to GG001TB Consensus CNA Profile",
+    subtitle = "Top-right quadrant = true clonal tumor candidates (high instability AND matching GG001TB chromosomal pattern)",
+    x        = "Run A Autosomal CNA Burden (Glial Lineage Baseline)",
+    y        = "Pearson r to GG001TB Consensus CNA Profile"
   ) +
-  theme_bw(base_size = 11) +
+  theme_bw(base_size = 10) +
   theme(plot.title = element_text(face = "bold"))
 
-# Violin + boxplot comparing Cortex Normal vs Tumor-Resident Normal vs Regional Query cells
-p_burden_groups <- ggplot(joint_cna_df, aes(x = bio_group, y = AtaCNV_cell_burden, fill = bio_group)) +
+# Burden violin across the 6 biological groups (Run A)
+p_burden_vln <- ggplot(joint_cna_df, aes(x = bio_group, y = cna_burden_runA, fill = bio_group)) +
   geom_violin(scale = "width", trim = TRUE, alpha = 0.75) +
   geom_boxplot(width = 0.16, outlier.size = 0.3, fill = "white", alpha = 0.85) +
-  geom_hline(yintercept = burden_cutoff, linetype = "dashed", color = "#E41A1C", linewidth = 0.8) +
-  scale_fill_manual(values = c(
-    "01_Cortex_Normal_Ref"    = "#1B9E77",
-    "02_TumorResident_Normal" = "#66A61E",
-    "03_GG001AC_Query"        = "#A6CEE3",
-    "04_GG001IF_Query"        = "#FDBF6F",
-    "05_GG001AMY_Query"       = "#CAB2D6",
-    "06_GG001TB_Query"        = "#FB9A99"
-  )) +
+  geom_hline(yintercept = burden_cutoff_95, linetype = "dashed", color = "#E41A1C", linewidth = 0.8) +
+  coord_cartesian(ylim = c(0, quantile(joint_cna_df$cna_burden_runA, 0.99, na.rm = TRUE))) +
   labs(
-    title    = "Single-Cell Autosomal CNV Burden: Cortex Normal vs Tumor-Resident Normal vs Regional Query",
-    subtitle = sprintf("Dashed red = 95%% Cortex Normal Reference cutoff (%.5f) | Tumor-Resident Normal acts as internal negative control", burden_cutoff),
+    title    = "Run A (Glial Lineage Baseline) Single-Cell CNA Burden Across Biological Groups",
+    subtitle = "Dashed red = 95th percentile of GG001AC Glial Reference",
     x        = NULL,
-    y        = "Segmented Autosomal CNV Burden (Mean (CopyRatio - 1)^2)"
+    y        = "Run A Autosomal CNA Burden"
   ) +
-  theme_bw(base_size = 11) +
-  theme(
-    legend.position = "none",
-    axis.text.x     = element_text(angle = 25, hjust = 1, face = "bold"),
-    plot.title      = element_text(face = "bold")
-  )
+  theme_bw(base_size = 10) +
+  theme(legend.position = "none", axis.text.x = element_text(angle = 22, hjust = 1, face = "bold"),
+        plot.title = element_text(face = "bold"))
 
-p_regional_summary <- ((p_prop_bar | p_prop_stack) / p_burden_groups) +
+p_regional_panel <- (p_prop_bar | p_burden_vln) / p_cor_scatter +
   plot_annotation(
-    title = "Patient GG001 Joint 4-Sample ATAC-CNA: Regional Tumor Proportions & Negative-Control Check",
+    title = paste0("Patient GG001 Dual-Baseline ATAC-CNA Summary | CNA-Quiet Flag: ", is_cna_quiet),
     theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 14))
   )
 
-print(p_regional_summary)
-ggsave(
-  filename = paste0(cna_out_dir, "Merged_4Samples_Regional_Tumor_Proportions.pdf"),
-  plot     = p_regional_summary,
-  width    = 16,
-  height   = 11
+print(p_regional_panel)
+ggsave(paste0(cna_out_dir, "Merged_4Samples_Regional_Tumor_Proportions.pdf"), p_regional_panel, width = 18, height = 11)
+```
+
+---
+
+## 6. Adopt #4 — Side-by-Side Run A vs. Run B Consensus Chromosomal Profiles (`chr1p`, `chr5`, `chr6`, `chr7`, `chr9`, `chr12` Highlighted)
+
+### Biological & Mathematical Rationale
+Plotting the consensus segmented copy-ratio profile along `chr1`–`chr22` for **Run A (Glial Lineage Baseline)** directly overlaid with **Run B (Microenvironment Baseline)** gives an immediate visual truth test:
+- **True somatic CNAs** (e.g., canonical ganglioglioma/glioma gains on `chr7` [*BRAF*/*EGFR*], `chr5`, `chr12`, or losses on `chr1p`, `chr9p` [*CDKN2A/B*], `chr6`) appear as **overlapping deviations in BOTH Run A and Run B** in `GG001TB` (and attenuated in `GG001IF` Interface), while remaining flat at `1.0` in `GG001AC`.
+- **Chromatin-accessibility artifacts** appear as sharp deviations in **Run B only** (dashed line) that disappear completely in **Run A** (solid line)!
+
+```{r plot_runA_vs_runB_profiles, fig.width=18, fig.height=10}
+# Build bin-level consensus profiles for Run A and Run B across each sample (non-TME query cells)
+bin_idx_df <- bins_auto %>%
+  dplyr::mutate(
+    bin_order = seq_len(nrow(bins_auto)),
+    chr       = factor(chr, levels = chr_levels)
+  )
+
+chr_bounds <- bin_idx_df %>%
+  dplyr::group_by(chr) %>%
+  dplyr::summarise(
+    xmin = min(bin_order),
+    xmax = max(bin_order),
+    xmid = mean(bin_order),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    chr_short  = gsub("^chr", "", as.character(chr)),
+    is_key_chr = chr %in% c("chr1", "chr5", "chr6", "chr7", "chr9", "chr12")
+  )
+
+# Highlight canonical ganglioglioma / glioma chromosomes (chr1p, chr5, chr6, chr7, chr9, chr12)
+key_chr_rects <- chr_bounds %>%
+  dplyr::filter(is_key_chr) %>%
+  dplyr::mutate(
+    # Highlight 1p (first ~122 Mbp of chr1) rather than whole chr1
+    xmax_hl = ifelse(chr == "chr1", xmin + 120, xmax),
+    label   = dplyr::case_when(
+      chr == "chr1"  ~ "1p",
+      chr == "chr7"  ~ "chr7 (BRAF/EGFR)",
+      chr == "chr9"  ~ "chr9 (CDKN2A)",
+      TRUE           ~ as.character(chr)
+    )
+  )
+
+profile_long <- lapply(sample_ids, function(samp) {
+  q_idx <- which(meta_kept$sample == samp & !meta_kept$is_tme_lineage)
+  data.frame(
+    bin_order = seq_len(ncol(cr_runA)),
+    sample    = samp,
+    RunA_Glial = colMeans(cr_runA[q_idx, , drop = FALSE], na.rm = TRUE),
+    RunB_TME   = colMeans(cr_runB[q_idx, , drop = FALSE], na.rm = TRUE),
+    stringsAsFactors = FALSE
+  )
+}) %>%
+  dplyr::bind_rows() %>%
+  tidyr::pivot_longer(cols = c("RunA_Glial", "RunB_TME"), names_to = "Baseline", values_to = "CopyRatio") %>%
+  dplyr::mutate(
+    sample   = factor(sample, levels = sample_ids),
+    Baseline = factor(Baseline, levels = c("RunA_Glial", "RunB_TME"),
+                      labels = c("Run A: Glial Lineage Baseline (Primary)", "Run B: Microenvironment Baseline (Control)"))
+  )
+
+p_chr_profiles <- ggplot(profile_long, aes(x = bin_order, y = CopyRatio, color = Baseline, linetype = Baseline)) +
+  geom_rect(
+    data = key_chr_rects,
+    aes(xmin = xmin, xmax = xmax_hl, ymin = -Inf, ymax = Inf),
+    inherit.aes = FALSE, fill = "#FFF3CD", alpha = 0.55
+  ) +
+  geom_vline(xintercept = chr_bounds$xmax, color = "grey82", linewidth = 0.25) +
+  geom_hline(yintercept = 1.0, linetype = "dotted", color = "black", linewidth = 0.5) +
+  geom_line(linewidth = 0.7) +
+  facet_wrap(~ sample, ncol = 1) +
+  scale_x_continuous(breaks = chr_bounds$xmid, labels = chr_bounds$chr_short, expand = c(0.01, 0.01)) +
+  scale_color_manual(values = c(
+    "Run A: Glial Lineage Baseline (Primary)"    = "#B2182B",
+    "Run B: Microenvironment Baseline (Control)" = "#2166AC"
+  )) +
+  scale_linetype_manual(values = c(
+    "Run A: Glial Lineage Baseline (Primary)"    = "solid",
+    "Run B: Microenvironment Baseline (Control)" = "dashed"
+  )) +
+  coord_cartesian(ylim = c(0.75, 1.30)) +
+  labs(
+    title    = "Adopt #4 — Run A (Glial Baseline) vs. Run B (Microenvironment Baseline) Consensus Chromosomal Profiles",
+    subtitle = "Shaded yellow = canonical glioma/ganglioglioma loci (1p, chr5, chr6, chr7 [BRAF/EGFR], chr9 [CDKN2A], chr12) | Divergence between solid & dashed lines = lineage chromatin artifact",
+    x        = "Autosomal Chromosomes (chr1 - chr22, 1 Mbp Bins)",
+    y        = "Mean Segmented Copy Ratio (Diploid = 1.0)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    legend.position = "top",
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    strip.background = element_rect(fill = "grey92"),
+    strip.text = element_text(face = "bold", size = 10),
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 13),
+    plot.subtitle = element_text(hjust = 0.5, size = 9.5)
+  )
+
+print(p_chr_profiles)
+ggsave(paste0(cna_out_dir, "Merged_4Samples_RunA_vs_RunB_Chr_Profiles.pdf"), p_chr_profiles, width = 18, height = 10)
+
+knitr::kable(
+  chr_concordance_df %>% dplyr::arrange(dplyr::desc(abs(Mean_TB_RunA - 1))),
+  digits  = 4,
+  caption = "Chromosome-Level Concordance Between Run A (Glial) and Run B (Microenvironment) in GG001TB"
 )
 ```
 
 ---
 
-## 7. Genome-Wide Segmented Heatmap: Cortex Normal vs. Tumor-Resident Normal vs. Regional Query Cells
-
-We generate **two heatmaps**:
-1. **Native `AtaCNV::plot_heatmap()`** on a stratified balanced subset (up to `max_heatmap_cells` cells across all 6 biological groups) for both pre-segmentation (`norm_re$copy_ratio`) and post-segmentation (`CNV_re$copy_ratio`).
-2. **Comparison `ComplexHeatmap` (`Merged_4Samples_Comparison_Heatmap.pdf`/`.png`)** explicitly stacked in biological order from top to bottom:
-   - **`01_Cortex_Normal_Ref`** (Cortex Microglia / Endothelial / Oligodendrocytes)
-   - **`02_TumorResident_Normal`** (Tumor-resident Microglia / Endothelial / Oligodendrocytes — direct visual check right below Cortex Normal!)
-   - **`03_GG001AC_Query`** $\rightarrow$ **`04_GG001IF_Query`** $\rightarrow$ **`05_GG001AMY_Query`** $\rightarrow$ **`06_GG001TB_Query`** (showing the stepwise emergence of clonal chromosomal gains/losses from Adjacent Cortex to Interface to Tumor Bulk).
+## 7. Genome-Wide Segmented Heatmap (Run A Glial Lineage Baseline): Cortex Normal vs. Tumor-Resident Normal vs. Regional Query
 
 ```{r plot_merged_heatmaps, fig.width=18, fig.height=12}
-# Stratified balanced sampling across the 6 biological groups for fast, crystal-clear heatmaps
 set.seed(42)
 groups_present <- levels(joint_cna_df$bio_group)
 per_group_cap  <- ceiling(max_heatmap_cells / length(groups_present))
@@ -710,63 +952,30 @@ per_group_cap  <- ceiling(max_heatmap_cells / length(groups_present))
 heatmap_df <- joint_cna_df %>%
   dplyr::group_by(bio_group) %>%
   dplyr::group_modify(~ {
-    if (nrow(.x) > per_group_cap) {
-      .x[sample(seq_len(nrow(.x)), per_group_cap), , drop = FALSE]
-    } else {
-      .x
-    }
+    if (nrow(.x) > per_group_cap) .x[sample(seq_len(nrow(.x)), per_group_cap), , drop = FALSE] else .x
   }) %>%
   dplyr::ungroup() %>%
-  dplyr::arrange(bio_group, AtaCNV_cell_burden)
+  dplyr::arrange(bio_group, cna_burden_runA)
 
 hm_cells <- heatmap_df$merged_cell_id
-cat("Rendering joint comparison heatmaps with", length(hm_cells), "stratified cells across 6 biological groups:\n")
-print(table(heatmap_df$bio_group))
-
-# 1. Native AtaCNV::plot_heatmap() (Pre- & Post-Segmentation)
-AtaCNV::plot_heatmap(
-  copy_ratio      = norm_re$copy_ratio[hm_cells, , drop = FALSE],
-  cell_cluster    = as.character(heatmap_df$bio_group),
-  cell_annotation = as.character(heatmap_df$sample),
-  output_dir      = cna_out_dir,
-  output_name     = "Merged_4Samples_copy_ratio_norm.png"
-)
-
-AtaCNV::plot_heatmap(
-  copy_ratio      = CNV_re$copy_ratio[hm_cells, , drop = FALSE],
-  cell_cluster    = as.character(heatmap_df$bio_group),
-  cell_annotation = as.character(heatmap_df$sample),
-  output_dir      = cna_out_dir,
-  output_name     = "Merged_4Samples_CNV_segmented.png"
-)
-
-# 2. Custom ComplexHeatmap with Cortex Normal vs Tumor-Resident Normal vs AC/IF/AMY/TB side-by-side
-seg_mat_hm <- CNV_re$copy_ratio[hm_cells, autosomal_mask, drop = FALSE]
-bins_auto  <- bins_seg[autosomal_mask, , drop = FALSE]
-chr_factor <- factor(bins_auto$chr, levels = paste0("chr", 1:22))
-chr_labels <- gsub("^chr", "", as.character(chr_factor))
+seg_mat_hm <- cr_runA[hm_cells, , drop = FALSE]
+chr_labels <- gsub("^chr", "", as.character(bins_auto$chr))
 chr_factor_short <- factor(chr_labels, levels = as.character(1:22))
 
-# Color scale centered at diploid 1.0 (blue = loss, white = 2N, red = gain)
 col_fun <- circlize::colorRamp2(c(0.5, 1.0, 1.5), c("#2166AC", "white", "#B2182B"))
-
-sample_cols <- c(
-  "GG001AC"  = "#4DAF4A",
-  "GG001IF"  = "#FF7F00",
-  "GG001AMY" = "#984EA3",
-  "GG001TB"  = "#E41A1C"
-)
-call_cols <- c("normal_cell" = "grey82", "tumor_cell" = "#E41A1C")
+sample_cols <- c("GG001AC" = "#4DAF4A", "GG001IF" = "#FF7F00", "GG001AMY" = "#984EA3", "GG001TB" = "#E41A1C")
+call_cols   <- c("normal_cell" = "grey82", "tumor_cell" = "#E41A1C")
+cor_col_fun <- circlize::colorRamp2(c(-0.5, 0, 0.7), c("#4575B4", "white", "#D73027"))
 
 row_ha <- ComplexHeatmap::rowAnnotation(
   Sample     = heatmap_df$sample,
   AtaCNV     = heatmap_df$AtaCNV_tumor_label,
-  col        = list(Sample = sample_cols, AtaCNV = call_cols),
-  width      = grid::unit(1.2, "cm"),
+  TB_Cor     = heatmap_df$tumor_profile_cor,
+  col        = list(Sample = sample_cols, AtaCNV = call_cols, TB_Cor = cor_col_fun),
+  width      = grid::unit(1.8, "cm"),
   annotation_name_gp = grid::gpar(fontsize = 9, fontface = "bold")
 )
 
-# Alternating chromosome top strip
 chr_strip_cols <- setNames(rep(c("grey80", "grey95"), 11), as.character(1:22))
 col_ha <- ComplexHeatmap::HeatmapAnnotation(
   Chr = chr_factor_short,
@@ -778,9 +987,9 @@ col_ha <- ComplexHeatmap::HeatmapAnnotation(
 
 ht_comp <- ComplexHeatmap::Heatmap(
   matrix            = seg_mat_hm,
-  name              = "Copy Ratio\n(2N = 1.0)",
+  name              = "Copy Ratio\n(Run A, 2N=1.0)",
   col               = col_fun,
-  cluster_rows      = FALSE,   # Already ordered by bio_group and CNV burden within each slice
+  cluster_rows      = FALSE,
   cluster_columns   = FALSE,
   row_split         = heatmap_df$bio_group,
   column_split      = chr_factor_short,
@@ -800,39 +1009,25 @@ ht_comp <- ComplexHeatmap::Heatmap(
 
 ComplexHeatmap::draw(
   ht_comp,
-  column_title    = "Patient GG001 Joint 4-Sample ATAC-CNA: Cortex Normal vs Tumor-Resident Normal vs Regional Query (chr1-chr22)",
+  column_title    = "Patient GG001 Joint 4-Sample ATAC-CNA (Run A Glial Baseline): Cortex vs Tumor-Resident Normal vs Regional Query",
   column_title_gp = grid::gpar(fontsize = 13, fontface = "bold"),
   merge_legend    = TRUE
 )
 
-pdf(file = paste0(cna_out_dir, "Merged_4Samples_Comparison_Heatmap.pdf"), width = 20, height = 11)
-ComplexHeatmap::draw(
-  ht_comp,
-  column_title    = "Patient GG001 Joint 4-Sample ATAC-CNA: Cortex Normal vs Tumor-Resident Normal vs Regional Query (chr1-chr22)",
-  column_title_gp = grid::gpar(fontsize = 13, fontface = "bold"),
-  merge_legend    = TRUE
-)
+pdf(file = paste0(cna_out_dir, "Merged_4Samples_Comparison_Heatmap_RunA.pdf"), width = 20, height = 11)
+ComplexHeatmap::draw(ht_comp, column_title = "Patient GG001 Joint 4-Sample ATAC-CNA (Run A Glial Baseline)",
+                     column_title_gp = grid::gpar(fontsize = 13, fontface = "bold"), merge_legend = TRUE)
 dev.off()
 
-png(filename = paste0(cna_out_dir, "Merged_4Samples_Comparison_Heatmap.png"), width = 2400, height = 1350, res = 150)
-ComplexHeatmap::draw(
-  ht_comp,
-  column_title    = "Patient GG001 Joint 4-Sample ATAC-CNA: Cortex Normal vs Tumor-Resident Normal vs Regional Query (chr1-chr22)",
-  column_title_gp = grid::gpar(fontsize = 13, fontface = "bold"),
-  merge_legend    = TRUE
-)
+png(filename = paste0(cna_out_dir, "Merged_4Samples_Comparison_Heatmap_RunA.png"), width = 2400, height = 1350, res = 150)
+ComplexHeatmap::draw(ht_comp, column_title = "Patient GG001 Joint 4-Sample ATAC-CNA (Run A Glial Baseline)",
+                     column_title_gp = grid::gpar(fontsize = 13, fontface = "bold"), merge_legend = TRUE)
 dev.off()
-
-cat("Saved Comparison Heatmaps to:", cna_out_dir, "\n")
 ```
 
 ---
 
-## 8. Project Joint 4-Sample `AtaCNV` Results onto the RPCA-Integrated 4-Sample UMAP
-
-Finally, we import the RPCA-integrated 4-sample Ganglioglioma object (`int_dynf_sct_rpca.Rds`), transfer all joint `AtaCNV` labels and scores (`AtaCNV_tumor_label`, `AtaCNV_subclone`, `AtaCNV_cell_burden`, `AtaCNV_cluster_score`, `AtaCNV_chr7_ratio`, `AtaCNV_bio_group`, `AtaCNV_sample`, `refined_celltype`) by cell ID, and plot:
-1. **The 6-Panel Joint Cohort UMAP Summary** (`Merged_4Samples_AtaCNV_Integrated_UMAP.pdf`), and
-2. **A 4-Panel Split-by-Sample UMAP** (`Merged_4Samples_AtaCNV_TumorCells_SplitBySample.pdf`) displaying **`"tumor_cell"` (red)** vs. **`"normal_cell"` (grey)** across `GG001AC`, `GG001IF`, `GG001AMY`, and `GG001TB` side-by-side!
+## 8. Project Dual-Baseline `AtaCNV` Results onto the RPCA-Integrated 4-Sample UMAP
 
 ```{r project_onto_integrated_umap, fig.width=18, fig.height=12}
 if (!file.exists(integrated_rds_path)) {
@@ -843,25 +1038,24 @@ cat("Loading RPCA-integrated 4-sample Seurat object...\n")
 integrated_obj <- readRDS(integrated_rds_path)
 int_cells <- colnames(integrated_obj)
 
-# Match joint AtaCNV results to integrated_obj by exact rna_cell_id (fallback: atac_barcode)
 m_int <- match(int_cells, joint_cna_df$rna_cell_id)
-if (sum(!is.na(m_int)) == 0) {
-  m_int <- match(int_cells, joint_cna_df$atac_barcode)
-}
-cat(sprintf("Matched %d / %d integrated cells (%.1f%%) to joint 4-sample AtaCNV calls.\n",
+if (sum(!is.na(m_int)) == 0) m_int <- match(int_cells, joint_cna_df$atac_barcode)
+cat(sprintf("Matched %d / %d integrated cells (%.1f%%) to joint 4-sample Dual-Baseline AtaCNV calls.\n",
             sum(!is.na(m_int)), length(int_cells), 100 * mean(!is.na(m_int))))
 
 meta_attach <- data.frame(
-  AtaCNV_sample        = as.character(joint_cna_df$sample[m_int]),
-  AtaCNV_bio_group     = as.character(joint_cna_df$bio_group[m_int]),
-  AtaCNV_refined_type  = as.character(joint_cna_df$refined_celltype[m_int]),
-  AtaCNV_tumor_label   = as.character(joint_cna_df$AtaCNV_tumor_label[m_int]),
-  AtaCNV_subclone      = as.character(joint_cna_df$AtaCNV_subclone[m_int]),
-  AtaCNV_cluster_score = as.numeric(joint_cna_df$AtaCNV_cluster_score[m_int]),
-  AtaCNV_cell_burden   = as.numeric(joint_cna_df$AtaCNV_cell_burden[m_int]),
-  AtaCNV_chr7_ratio    = as.numeric(joint_cna_df$AtaCNV_chr7_ratio[m_int]),
-  row.names            = int_cells,
-  stringsAsFactors     = FALSE
+  AtaCNV_sample         = as.character(joint_cna_df$sample[m_int]),
+  AtaCNV_bio_group      = as.character(joint_cna_df$bio_group[m_int]),
+  AtaCNV_refined_type   = as.character(joint_cna_df$refined_celltype[m_int]),
+  AtaCNV_tumor_label    = as.character(joint_cna_df$AtaCNV_tumor_label[m_int]),
+  AtaCNV_subclone       = as.character(joint_cna_df$AtaCNV_subclone[m_int]),
+  AtaCNV_cluster_score  = as.numeric(joint_cna_df$AtaCNV_cluster_score[m_int]),
+  AtaCNV_burden_runA    = as.numeric(joint_cna_df$cna_burden_runA[m_int]),
+  AtaCNV_burden_runB    = as.numeric(joint_cna_df$cna_burden_runB[m_int]),
+  AtaCNV_tb_profile_cor = as.numeric(joint_cna_df$tumor_profile_cor[m_int]),
+  AtaCNV_chr7_ratio     = as.numeric(joint_cna_df$AtaCNV_chr7_ratio[m_int]),
+  row.names             = int_cells,
+  stringsAsFactors      = FALSE
 )
 
 meta_attach$AtaCNV_tumor_label[is.na(meta_attach$AtaCNV_tumor_label)] <- "No_ATAC_CNA"
@@ -874,100 +1068,55 @@ meta_attach$AtaCNV_tumor_label <- factor(
 
 integrated_obj <- AddMetaData(integrated_obj, metadata = meta_attach)
 
-# Resolve integrated UMAP reduction
 reds <- names(integrated_obj@reductions)
-umap_red <- if (integrated_umap_reduction %in% reds) {
-  integrated_umap_reduction
-} else {
-  reds[grepl("umap", reds, ignore.case = TRUE)][1]
-}
-cat("Projecting joint AtaCNV results onto integrated reduction:", umap_red, "\n")
+umap_red <- if (integrated_umap_reduction %in% reds) integrated_umap_reduction else reds[grepl("umap", reds, ignore.case = TRUE)][1]
 
 p1 <- DimPlot(integrated_obj, reduction = umap_red, group.by = "AtaCNV_refined_type",
               label = TRUE, repel = TRUE, pt.size = 0.25) +
-  ggtitle("Refined Transferred Cell Types (Script 05)")
+  ggtitle("Refined Transferred Cell Types (Wang 2025)")
 
 p2 <- DimPlot(
-  integrated_obj,
-  reduction = umap_red,
-  group.by  = "AtaCNV_tumor_label",
-  cols      = c("No_ATAC_CNA" = "grey92", "normal_cell" = "grey75", "tumor_cell" = "#E41A1C"),
-  order     = "tumor_cell",
-  pt.size   = 0.25
-) + ggtitle("Joint AtaCNV Classification (tumor_cell vs normal_cell)")
+  integrated_obj, reduction = umap_red, group.by = "AtaCNV_tumor_label",
+  cols = c("No_ATAC_CNA" = "grey92", "normal_cell" = "grey75", "tumor_cell" = "#E41A1C"),
+  order = "tumor_cell", pt.size = 0.25
+) + ggtitle("Dual-Criteria AtaCNV Call (Burden_RunA + TB Profile Cor)")
 
-p3 <- DimPlot(
-  integrated_obj,
-  reduction = umap_red,
-  group.by  = "AtaCNV_subclone",
-  label     = TRUE,
-  repel     = TRUE,
-  pt.size   = 0.25
-) + ggtitle("Joint AtaCNV Clonal Subtypes")
+p3 <- FeaturePlot(integrated_obj, reduction = umap_red, features = "AtaCNV_tb_profile_cor",
+                  cols = c("#2166AC", "grey90", "#B2182B"), pt.size = 0.25) +
+  ggtitle("Correlation to GG001TB Consensus CNA Profile (r)")
 
-p4 <- FeaturePlot(integrated_obj, reduction = umap_red, features = "AtaCNV_cluster_score",
+p4 <- FeaturePlot(integrated_obj, reduction = umap_red, features = "AtaCNV_burden_runA",
                   cols = c("grey90", "orange", "firebrick"), pt.size = 0.25) +
-  ggtitle("AtaCNV::CNV_score (Sample x CellType Burden)")
+  ggtitle("Run A Single-Cell CNA Burden (Glial Lineage Baseline)")
 
-p5 <- FeaturePlot(integrated_obj, reduction = umap_red, features = "AtaCNV_cell_burden",
+p5 <- FeaturePlot(integrated_obj, reduction = umap_red, features = "AtaCNV_burden_runB",
                   cols = c("grey90", "orange", "firebrick"), pt.size = 0.25) +
-  ggtitle("Single-Cell Autosomal CNV Burden")
+  ggtitle("Run B Single-Cell CNA Burden (Microenvironment Baseline)")
 
 p6 <- FeaturePlot(integrated_obj, reduction = umap_red, features = "AtaCNV_chr7_ratio",
                   cols = c("#2166AC", "grey90", "#B2182B"), pt.size = 0.25) +
-  ggtitle("Segmented chr7 Copy Ratio (BRAF Locus)")
+  ggtitle("Segmented chr7 Copy Ratio (Run A, BRAF Locus)")
 
 combined_int_umap <- (p1 | p2 | p3) / (p4 | p5 | p6) +
   plot_annotation(
-    title = "Patient GG001 RPCA-Integrated 4-Sample UMAP — Joint ATAC-CNA Results",
+    title = "Patient GG001 RPCA-Integrated 4-Sample UMAP — Dual-Baseline ATAC-CNA Results",
     theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 15))
   )
-
 print(combined_int_umap)
 
-# Split UMAP by sample (AC -> IF -> AMY -> TB) to visually compare regional tumor density!
 sub_with_sample <- subset(integrated_obj, cells = colnames(integrated_obj)[!is.na(integrated_obj$AtaCNV_sample)])
 p_split_tumor <- DimPlot(
-  sub_with_sample,
-  reduction = umap_red,
-  group.by  = "AtaCNV_tumor_label",
-  split.by  = "AtaCNV_sample",
-  cols      = c("No_ATAC_CNA" = "grey92", "normal_cell" = "grey78", "tumor_cell" = "#E41A1C"),
-  order     = "tumor_cell",
-  ncol      = 2,
-  pt.size   = 0.3
-) + ggtitle("Putative Tumoral Cells ('tumor_cell') Across Patient GG001 Spatial Regions (AC -> IF -> AMY -> TB)")
-
+  sub_with_sample, reduction = umap_red, group.by = "AtaCNV_tumor_label",
+  split.by = "AtaCNV_sample",
+  cols = c("No_ATAC_CNA" = "grey92", "normal_cell" = "grey78", "tumor_cell" = "#E41A1C"),
+  order = "tumor_cell", ncol = 2, pt.size = 0.3
+) + ggtitle("Putative Tumoral Cells Across Spatial Regions (Adjacent Cortex -> Interface -> Amygdala -> Tumor Body)")
 print(p_split_tumor)
 
-ggsave(
-  filename = paste0(cna_out_dir, "Merged_4Samples_AtaCNV_Integrated_UMAP.pdf"),
-  plot     = combined_int_umap,
-  width    = 20,
-  height   = 12
-)
-ggsave(
-  filename = paste0(cna_out_dir, "Merged_4Samples_AtaCNV_TumorCells_SplitBySample.pdf"),
-  plot     = p_split_tumor,
-  width    = 16,
-  height   = 12
-)
+ggsave(paste0(cna_out_dir, "Merged_4Samples_AtaCNV_Integrated_UMAP.pdf"), combined_int_umap, width = 20, height = 12)
+ggsave(paste0(cna_out_dir, "Merged_4Samples_AtaCNV_TumorCells_SplitBySample.pdf"), p_split_tumor, width = 16, height = 12)
 
-# Always save lightweight metadata aligned to integrated_obj (zero C-stack risk)
 saveRDS(meta_attach, file = paste0(cna_out_dir, "integrated_obj_AtaCNV_metadata.rds"))
-
-out_int_rds <- paste0(cna_out_dir, "integrated_ganglioglioma_with_Joint_AtaCNV.rds")
-tryCatch({
-  integrated_obj@commands <- list()
-  integrated_obj@tools    <- list()
-  saveRDS(integrated_obj, file = out_int_rds)
-  cat("Saved updated integrated Seurat object with Joint AtaCNV results to:\n  ", out_int_rds, "\n")
-}, error = function(e) {
-  message("Note: Full saveRDS(integrated_obj) hit Linux C-stack limit (", e$message, ").\n",
-          "Attach joint AtaCNV metadata anytime with:\n",
-          "  meta <- readRDS('", paste0(cna_out_dir, "integrated_obj_AtaCNV_metadata.rds"), "')\n",
-          "  integrated_obj <- AddMetaData(integrated_obj, metadata = meta)")
-})
 ```
 
 ---
