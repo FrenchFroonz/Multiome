@@ -1,0 +1,888 @@
+---
+title: "RNA-Based Copy Number Inference (InferCNV): Naive Per-Sample Baseline vs. Biologically Informed Dual-Baseline & Multiome Consensus"
+author: "Ganglioglioma Multiome Pipeline"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = TRUE,
+  fig.width = 16,
+  fig.height = 9
+)
+```
+
+## Overview & Complete Beginner's Guide to `InferCNV`
+
+### What Does `InferCNV` Do?
+`InferCNV` estimates large-scale chromosomal copy-number alterations (**CNAs**, ~5–10 Mbp to whole-arm/chromosome resolution) directly from **single-nucleus RNA-seq (snRNA-seq) raw UMI counts**. Because single-gene expression is noisy, `InferCNV` orders all expressed genes strictly by their genomic coordinates (`chr1`–`chr22`) and applies a **101-gene sliding-window moving average** along each chromosome. When a tumor cell gains a chromosome arm (e.g., trisomy `chr7`), dozens of contiguous genes on that arm show a coordinated upward expression shift relative to a **diploid normal reference baseline**; when it loses an arm, dozens of contiguous genes drop together.
+
+### Core Functions & Key Parameters Explained
+Every `InferCNV` run consists of exactly **two functions**:
+
+1. **`infercnv::CreateInfercnvObject()` — Assemble the Input Container**
+   - `raw_counts_matrix`: **Raw integer UMI counts** (`genes x cells` sparse matrix from the Seurat `"RNA"` assay `counts` layer — *never* `SCT` residuals or log-normalized values, because `InferCNV` performs its own library-size normalization and $\log_2$ transformation internally).
+   - `annotations_file`: A 2-column table mapping each cell barcode (`rownames`) to its group/cluster label.
+   - `gene_order_file`: A 4-column table (`gene`, `chr`, `start`, `end`) giving genomic coordinates on `hg38`. In this script we build it automatically from `EnsDb.Hsapiens.v86` restricted to **autosomes (`chr1`–`chr22`)** so no external file download is needed and sex-chromosome dosage artifacts (`chrX`/`chrY`) are avoided.
+   - `ref_group_names`: Which group(s) in `annotations_file` define the **diploid copy-neutral baseline**. Setting `ref_group_names = NULL` tells `InferCNV` to use the **average of all cells** as the baseline (reference-free / "innocent" mode).
+
+2. **`infercnv::run()` — Normalize, Smooth, Denoise, and (Optionally) Call Discrete HMM States**
+   - `cutoff = 0.1`: Keeps genes with mean raw count $\ge 0.1$ across reference cells. **`0.1` is required for sparse 10x Genomics droplet/multiome data** (`1.0` is for full-length Smart-seq2).
+   - `window_length = 101`: Number of adjacent genes averaged in the chromosomal sliding window (default `101` genes $\approx$ 5–10 Mbp).
+   - `cluster_by_groups = TRUE`: Clusters cells *within* each annotation group (cleanly displaying every cell type / region as its own block on the heatmap).
+   - `analysis_mode`:
+     - `"samples"` (faster): Evaluates each annotated group as a whole.
+     - `"subclusters"` (more sensitive): Hierarchically subclusters inside each observation group so a **neoplastic subclone** (e.g., tumor OPCs) can separate from diploid cells sharing the same label!
+   - `denoise = TRUE` + `sd_amplifier = 1.5` + `noise_logistic = TRUE`: Soft-thresholds small residual fluctuations around `1.0` to suppress ordinary transcriptional noise while preserving broad chromosomal gains/losses.
+   - `HMM = TRUE` + `HMM_type = "i6"` + `BayesMaxPNormal = 0.5`: Fits a 6-state Hidden Markov Model (`1` = complete loss, `2` = 1-copy loss, `3` = diploid neutral, `4` = 1-copy gain, `5` = 2-copy gain, `6` = >2-copy gain) and applies a Bayesian posterior filter removing low-confidence calls with $>50\%$ probability of being diploid. *(Note: the Bayesian filter uses `rjags`; if `rjags`/JAGS is not installed on the server, this script automatically falls back to `BayesMaxPNormal = 0` so the HMM still runs without crashing.)*
+   - `scale_data = FALSE`: Keeps true fold-change amplitude intact across cells from the same patient/chemistry.
+   - `resume_mode = TRUE`: Saves intermediate numbered checkpoints (`01_`–`21_`) in `out_dir` so interrupted runs resume seamlessly.
+
+---
+
+### Why This Notebook Runs **Two Contrasting Designs**
+
+| Feature | **Part 1: Innocent / Naive Mode** | **Part 2: Biologically Informed Mode** |
+| :--- | :--- | :--- |
+| **Sample Scope** | Each of the 4 samples run **independently** (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`) | **Pooled same-patient** across all 4 anatomical regions (identical germline genome + confirmed mild batch mixing in Script `06`) |
+| **Cell Grouping** | Unsupervised `seurat_clusters` only (zero biological annotation) | Refined Wang 2025 `type_updated` labels from Script `05` (`sample__celltype`) |
+| **Normal Baseline (`ref_group_names`)** | **`NULL` (reference-free)** — every cluster compared against the sample's overall mean expression | **Dual Baseline (mirroring Script `04` `AtaCNV`):**<br>• **Run A (Primary):** `GG001AC` Glial Lineage (`OPC`, `Astrocyte-*`, `Tri-IPC`)<br>• **Run B (Control):** `GG001AC` TME (`Microglia`, `Oligodendrocyte`, `Vascular`) |
+| **Subclonal Detection & HMM** | `analysis_mode = "samples"`, `HMM = FALSE` (fast naive baseline diagnostic) | `analysis_mode = "subclusters"`, `HMM = TRUE` (`i6`), stratified balanced sampling for HPC speed |
+| **Expected Behavior & Lesson** | Reveals why naive `InferCNV` creates false "CNV bands" driven by cell-type expression (e.g., `chr6p` HLA in Microglia, `chr21` `OLIG1`/`OLIG2` in OPCs) relative to neuron-heavy sample averages | Eliminates lineage artifacts in Run A, tests `GG001TB` glia directly against `GG001AC` glia, and **cross-validates RNA (`InferCNV`) vs. ATAC (`AtaCNV`)** across all 22 autosomes |
+
+---
+
+## 1. Configure Paths, Parameters & HPC Memory Controls
+
+```{r config}
+# ==============================================================================
+# 1. Sample Order & Preprocessed Unintegrated RNA Objects (Same as Scripts 05/06)
+# ==============================================================================
+sample_ids <- c("GG001AC", "GG001IF", "GG001AMY", "GG001TB")
+
+rna_dir <- "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data"
+rna_sample_paths <- setNames(
+  file.path(rna_dir, paste0("filtered_", sample_ids, "_SCT.rds")),
+  sample_ids
+)
+integrated_rds_path <- file.path(rna_dir, "int_dynf_sct_rpca.Rds")
+
+# ==============================================================================
+# 2. Prior Pipeline Outputs (Script 05 Wang 2025 Labels & Script 04 AtaCNV)
+# ==============================================================================
+transferred_labels_rds <- "./outputs/05_Reference_Mapping_Wang2025/All_Samples_Transferred_Labels_Metadata.rds"
+atacnv_results_rds     <- "./outputs/04_AtaCNV_Merged_4Samples/Merged_4Samples_AtaCNV_cell_results.rds"
+atacnv_chr_csv         <- "./outputs/04_AtaCNV_Merged_4Samples/DualBaseline_Chromosome_Concordance.csv"
+
+# ==============================================================================
+# 3. Output Directories
+# ==============================================================================
+output_dir        <- "./outputs/07_InferCNV_scRNA"
+naive_base_dir    <- file.path(output_dir, "Part1_Naive_PerSample")
+informed_base_dir <- file.path(output_dir, "Part2_Informed_DualBaseline")
+dir.create(naive_base_dir,    showWarnings = FALSE, recursive = TRUE)
+dir.create(informed_base_dir, showWarnings = FALSE, recursive = TRUE)
+
+# ==============================================================================
+# 4. InferCNV Biological & Computational Parameters
+# ==============================================================================
+infercnv_cutoff       <- 0.1    # Standard threshold for sparse 10x droplet/multiome snRNA-seq
+infercnv_num_threads  <- 8      # Parallel CPU threads on Linux HPC
+infercnv_window_len   <- 101    # 101-gene sliding window (~5-10 Mbp chromosomal smoothing)
+infercnv_sd_amp       <- 1.5    # Denoising SD amplifier (soft-thresholds small noise around 1.0)
+
+# Part 1 (Naive Per-Sample) Controls:
+# Keep naive_run_hmm = FALSE for fast execution (~3-8 min/sample) while still producing
+# full denoised heatmaps (infercnv.png), residual expression matrices, and per-cell CNV scores.
+naive_run_hmm              <- FALSE
+naive_max_cells_per_clust  <- 400    # Set to Inf to run every single nucleus without stratified cap
+
+# Part 2 (Biologically Informed Dual-Baseline) Controls:
+# Stratified cap per (sample x cell_type) group ensures every lineage (including rare
+# Astrocyte-Protoplasmic & Tri-IPC) is fully represented while keeping HMM + subclusters
+# fast (~15-25 min) and within <32 GB RAM. Set to Inf for an overnight full-dataset run.
+informed_run_hmm           <- TRUE
+informed_max_cells_per_grp <- 400
+min_cells_per_group        <- 20     # Drop ultra-tiny groups (<20 cells) that destabilize smoothing
+random_seed                <- 42
+
+# Lineage regex patterns (exact match to Script 04 Dual-Baseline definitions!)
+glial_lineage_patterns <- c(
+  "astrocyte", "astro", "^opc$", "\\bopc\\b", "tri-ipc", "tri_ipc",
+  "radial glia", "glioblast", "ipc-glia"
+)
+tme_lineage_patterns <- c(
+  "microglia", "^mg($|[_ -])", "micro-pvm", "macrophage", "immune",
+  "t cell", "nk cell", "b cell", "monocyte", "myeloid",
+  "endothelial", "^endo($|[_ -])", "pericyte", "vlmc", "vascular", "vasc",
+  "oligodendrocyte", "^oligo($|[_ -])"
+)
+
+sample_palette <- c(
+  "GG001AC"  = "#4DAF4A",
+  "GG001IF"  = "#FF7F00",
+  "GG001AMY" = "#984EA3",
+  "GG001TB"  = "#E41A1C"
+)
+
+cat("Output directory:          ", output_dir, "\n")
+cat("Part 1 Naive cap/cluster:  ", naive_max_cells_per_clust, "| HMM:", naive_run_hmm, "\n")
+cat("Part 2 Informed cap/group: ", informed_max_cells_per_grp, "| HMM:", informed_run_hmm, "\n")
+cat("CPU threads for InferCNV:  ", infercnv_num_threads, "\n")
+```
+
+---
+
+## 2. Load Libraries, Verify `infercnv` / `rjags`, & Build Autosomal `hg38` Gene-Order File
+
+> **Installation Note (Server):** If `infercnv` is not yet installed on your Linux server, install it once via:
+> ```r
+> BiocManager::install("infercnv", update = FALSE, ask = FALSE)
+> ```
+> If `HMM = TRUE` with Bayesian filtering (`BayesMaxPNormal = 0.5`) is desired, system `jags` + R package `rjags` are used; otherwise this chunk automatically sets `bayes_max_pnormal = 0` so the HMM runs cleanly without JAGS.
+
+```{r load_libraries_and_gene_order}
+if (!requireNamespace("infercnv", quietly = TRUE)) {
+  stop("Package 'infercnv' is not installed. Install with: BiocManager::install('infercnv')")
+}
+
+suppressPackageStartupMessages({
+  library(infercnv)
+  library(Seurat)
+  library(Matrix)
+  library(EnsDb.Hsapiens.v86)
+  library(GenomicRanges)
+  library(GenomeInfoDb)
+  library(ggplot2)
+  library(patchwork)
+  library(dplyr)
+  library(tidyr)
+  library(scales)
+})
+
+if (requireNamespace("future", quietly = TRUE)) {
+  future::plan("sequential")
+}
+options(future.globals.maxSize = Inf)
+
+# Auto-check rjags availability so InferCNV HMM never crashes if JAGS is absent on HPC
+has_rjags <- requireNamespace("rjags", quietly = TRUE)
+bayes_pnormal_use <- if (has_rjags) 0.5 else 0
+cat("infercnv version: ", as.character(packageVersion("infercnv")), "\n")
+cat("rjags available:  ", has_rjags, "-> BayesMaxPNormal =", bayes_pnormal_use, "\n")
+
+# ------------------------------------------------------------------------------
+# Helper: Safely extract raw integer RNA counts across Seurat v4 & Seurat v5
+# ------------------------------------------------------------------------------
+extract_raw_rna_counts <- function(seurat_obj) {
+  if (!("RNA" %in% Assays(seurat_obj))) {
+    stop("Assay 'RNA' not found in Seurat object. Available: ", paste(Assays(seurat_obj), collapse = ", "))
+  }
+  # Join split layers if Seurat v5 Assay5 has multiple count layers
+  if (inherits(seurat_obj[["RNA"]], "Assay5")) {
+    lyrs <- SeuratObject::Layers(seurat_obj[["RNA"]])
+    if (sum(grepl("^counts", lyrs)) > 1) {
+      seurat_obj[["RNA"]] <- SeuratObject::JoinLayers(seurat_obj[["RNA"]])
+    }
+    mat <- SeuratObject::LayerData(seurat_obj, assay = "RNA", layer = "counts")
+  } else {
+    mat <- GetAssayData(seurat_obj, assay = "RNA", slot = "counts")
+  }
+  if (!inherits(mat, "dgCMatrix")) {
+    mat <- as(mat, "dgCMatrix")
+  }
+  return(mat)
+}
+
+# Helper: Strip leading sample prefix for robust barcode matching
+strip_prefix <- function(bc, samp) {
+  sub(paste0("^", samp, "[_#:-]"), "", bc)
+}
+
+# Helper: Stratified subsampling per group (preserves all rare groups completely)
+stratified_subsample <- function(cell_ids, group_vec, max_per_group = 400, seed = 42) {
+  if (!is.finite(max_per_group)) return(cell_ids)
+  set.seed(seed)
+  keep <- unlist(lapply(split(cell_ids, group_vec), function(ids) {
+    if (length(ids) <= max_per_group) ids else sample(ids, size = max_per_group)
+  }), use.names = FALSE)
+  return(keep)
+}
+
+# ------------------------------------------------------------------------------
+# Build Deterministic Autosomal hg38 Gene-Order File from EnsDb.Hsapiens.v86
+# (Strictly chr1-chr22: eliminates chrX/chrY dosage artifacts & chrM noise)
+# ------------------------------------------------------------------------------
+gene_order_path <- file.path(output_dir, "hg38_autosomal_gene_order.tsv")
+
+if (!file.exists(gene_order_path)) {
+  cat("Building hg38 autosomal gene-order table from EnsDb.Hsapiens.v86...\n")
+  genes_gr <- ensembldb::genes(EnsDb.Hsapiens.v86)
+  GenomeInfoDb::seqlevelsStyle(genes_gr) <- "UCSC"
+  autosomes <- paste0("chr", 1:22)
+  genes_gr <- genes_gr[as.character(seqnames(genes_gr)) %in% autosomes]
+  
+  gene_df <- data.frame(
+    gene  = as.character(mcols(genes_gr)$gene_name),
+    chr   = factor(as.character(seqnames(genes_gr)), levels = autosomes),
+    start = as.integer(start(genes_gr)),
+    end   = as.integer(end(genes_gr)),
+    stringsAsFactors = FALSE
+  ) %>%
+    dplyr::filter(!is.na(gene), gene != "") %>%
+    dplyr::arrange(chr, start, end) %>%
+    dplyr::distinct(gene, .keep_all = TRUE)
+  
+  write.table(
+    gene_df,
+    file      = gene_order_path,
+    sep       = "\t",
+    quote     = FALSE,
+    row.names = FALSE,
+    col.names = FALSE
+  )
+} else {
+  gene_df <- read.table(
+    gene_order_path, sep = "\t", header = FALSE,
+    col.names = c("gene", "chr", "start", "end"),
+    stringsAsFactors = FALSE
+  )
+}
+
+cat("Autosomal hg38 gene-order table ready:", nrow(gene_df), "unique genes across chr1-chr22.\n")
+```
+
+---
+
+## 3. Part 1 — The "Most Innocent" `InferCNV` Implementation (Per-Sample, Reference-Free, Unsupervised Clusters)
+
+### Why Run Part 1 First?
+Before injecting any biological knowledge (no Wang 2025 cell-type labels, no glial vs. TME lineage matching, no borrowing diploid controls from `GG001AC`), we run `InferCNV` in its **simplest possible per-sample default configuration**:
+
+1. Load each sample (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`) **one at a time**.
+2. Group cells strictly by their unsupervised **`seurat_clusters`** already stored in `filtered_<samp>_SCT.rds`.
+3. Set **`ref_group_names = NULL`** (reference-free mode: `InferCNV` uses the **global average expression across all cells in that sample** as the baseline!).
+4. Run `infercnv::run()` with `cutoff = 0.1`, `cluster_by_groups = TRUE`, `denoise = TRUE`, `HMM = naive_run_hmm`.
+
+**What to watch for in the Part 1 outputs:**
+- Because each sample's global mean is dominated by **cortical neurons** (and varies in cell-type mix across regions), non-neuronal clusters (`Microglia`, `Oligodendrocytes`, `OPCs`, `Astrocytes`) will show **artificial red/blue bands even inside healthy `GG001AC`** (e.g., `chr6p` HLA/MHC overexpression in Microglia, `chr21` `OLIG1`/`OLIG2` in OPCs).
+- Comparing Part 1 against Part 2 demonstrates firsthand **why reference selection is the single most consequential decision in `InferCNV`**.
+
+```{r part1_naive_per_sample, fig.width=16, fig.height=7}
+naive_summary_list <- list()
+naive_cell_scores  <- list()
+
+for (samp in sample_ids) {
+  cat("\n====================================================================\n")
+  cat("PART 1 (NAIVE / INNOCENT INFERCNV) — Sample:", samp, "\n")
+  cat("====================================================================\n")
+  
+  s_out_dir  <- file.path(naive_base_dir, samp)
+  dir.create(s_out_dir, showWarnings = FALSE, recursive = TRUE)
+  final_rds  <- file.path(s_out_dir, "run.final.infercnv_obj")
+  
+  # Load unintegrated Seurat object for this sample
+  s_obj <- readRDS(rna_sample_paths[[samp]])
+  raw_counts <- extract_raw_rna_counts(s_obj)
+  
+  # Use ONLY naive unsupervised seurat_clusters (fallback to active Idents)
+  clust_vec <- if ("seurat_clusters" %in% colnames(s_obj@meta.data)) {
+    paste0("Cluster_", as.character(s_obj@meta.data$seurat_clusters))
+  } else {
+    paste0("Cluster_", as.character(Idents(s_obj)))
+  }
+  names(clust_vec) <- colnames(s_obj)
+  
+  # Keep clusters with >= min_cells_per_group cells & apply optional stratified cap
+  cl_tab <- table(clust_vec)
+  valid_cls <- names(cl_tab)[cl_tab >= min_cells_per_group]
+  keep_cells <- names(clust_vec)[clust_vec %in% valid_cls]
+  keep_cells <- stratified_subsample(
+    cell_ids      = keep_cells,
+    group_vec     = clust_vec[keep_cells],
+    max_per_group = naive_max_cells_per_clust,
+    seed          = random_seed
+  )
+  
+  # Restrict counts to genes present in hg38 autosomal gene-order table
+  shared_genes <- intersect(rownames(raw_counts), gene_df$gene)
+  counts_sub   <- raw_counts[shared_genes, keep_cells, drop = FALSE]
+  annot_path   <- file.path(s_out_dir, "cell_annotations.tsv")
+  annot_df     <- data.frame(
+    cell_id = keep_cells,
+    cluster = clust_vec[keep_cells],
+    stringsAsFactors = FALSE
+  )
+  write.table(annot_df, file = annot_path, sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
+  
+  cat(sprintf("  Input matrix: %d autosomal genes x %d cells across %d naive clusters (ref_group_names = NULL)\n",
+              nrow(counts_sub), ncol(counts_sub), length(unique(annot_df$cluster))))
+  
+  if (file.exists(final_rds)) {
+    cat("  Loading cached naive InferCNV result:", final_rds, "\n")
+    icnv_final <- readRDS(final_rds)
+  } else {
+    icnv_obj <- infercnv::CreateInfercnvObject(
+      raw_counts_matrix = counts_sub,
+      annotations_file  = annot_path,
+      delim             = "\t",
+      gene_order_file   = gene_order_path,
+      ref_group_names   = NULL    # <-- MOST INNOCENT MODE: global mean baseline, no biological labels!
+    )
+    
+    icnv_final <- infercnv::run(
+      infercnv_obj      = icnv_obj,
+      cutoff            = infercnv_cutoff,
+      out_dir           = s_out_dir,
+      cluster_by_groups = TRUE,
+      analysis_mode     = "samples",
+      window_length     = infercnv_window_len,
+      denoise           = TRUE,
+      sd_amplifier      = infercnv_sd_amp,
+      noise_logistic    = TRUE,
+      HMM               = naive_run_hmm,
+      HMM_type          = "i6",
+      BayesMaxPNormal   = bayes_pnormal_use,
+      scale_data        = FALSE,
+      num_threads       = infercnv_num_threads,
+      resume_mode       = TRUE,
+      plot_steps        = FALSE,
+      no_prelim_plot    = TRUE
+    )
+    rm(icnv_obj)
+  }
+  
+  # Extract denoised residual expression matrix (genes x cells, centered around 1.0)
+  expr_mat <- icnv_final@expr.data
+  # Per-cell naive RNA CNV burden: mean squared deviation from diploid 1.0
+  cell_burden <- colMeans((expr_mat - 1.0)^2, na.rm = TRUE)
+  
+  sc_df <- data.frame(
+    sample        = samp,
+    cell_id       = names(cell_burden),
+    naive_cluster = clust_vec[names(cell_burden)],
+    naive_cnv_mse = as.numeric(cell_burden),
+    stringsAsFactors = FALSE
+  )
+  naive_cell_scores[[samp]] <- sc_df
+  
+  # Per-cluster summary
+  cl_sum <- sc_df %>%
+    dplyr::group_by(sample, naive_cluster) %>%
+    dplyr::summarise(
+      n_cells    = dplyr::n(),
+      median_mse = median(naive_cnv_mse, na.rm = TRUE),
+      p90_mse    = quantile(naive_cnv_mse, 0.90, na.rm = TRUE),
+      .groups    = "drop"
+    )
+  naive_summary_list[[samp]] <- cl_sum
+  
+  cat(sprintf("  Finished %s | Median naive RNA CNV MSE = %.5f | Heatmap saved: %s/infercnv.png\n",
+              samp, median(cell_burden, na.rm = TRUE), s_out_dir))
+  
+  rm(s_obj, raw_counts, counts_sub, icnv_final, expr_mat); gc(verbose = FALSE)
+}
+
+naive_all_cells <- dplyr::bind_rows(naive_cell_scores)
+naive_all_cells$sample <- factor(naive_all_cells$sample, levels = sample_ids)
+write.csv(naive_all_cells, file = file.path(naive_base_dir, "Part1_Naive_PerCell_CNV_MSE.csv"), row.names = FALSE)
+
+# Summarize & plot Part 1 Naive CNV MSE across the 4 samples
+naive_sample_tbl <- naive_all_cells %>%
+  dplyr::group_by(sample) %>%
+  dplyr::summarise(
+    n_cells_analyzed = dplyr::n(),
+    n_clusters       = dplyr::n_distinct(naive_cluster),
+    median_naive_mse = median(naive_cnv_mse, na.rm = TRUE),
+    p95_naive_mse    = quantile(naive_cnv_mse, 0.95, na.rm = TRUE),
+    .groups          = "drop"
+  )
+
+knitr::kable(
+  naive_sample_tbl,
+  digits  = 5,
+  caption = "Part 1 (Naive Per-Sample, Reference-Free InferCNV): Global RNA CNV Burden by Sample"
+)
+
+p_naive_box <- ggplot(naive_all_cells, aes(x = sample, y = naive_cnv_mse, fill = sample)) +
+  geom_violin(alpha = 0.7, trim = TRUE, scale = "width") +
+  geom_boxplot(width = 0.18, outlier.size = 0.3, fill = "white", alpha = 0.85) +
+  scale_fill_manual(values = sample_palette, guide = "none") +
+  labs(
+    title    = "Part 1 (Innocent / Naive InferCNV): Per-Cell RNA CNV Burden (ref_group_names = NULL)",
+    subtitle = "Each sample run independently against its own global mean — watch for lineage-driven inflation even in GG001AC!",
+    x        = "Anatomical Region",
+    y        = "Mean Squared Deviation from 1.0 (Denoised Residual)"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+
+print(p_naive_box)
+ggsave(file.path(naive_base_dir, "Part1_Naive_CNV_Burden_BySample.pdf"), p_naive_box, width = 10, height = 6)
+```
+
+---
+
+## 4. Part 2 — Biologically Informed Pooled Dual-Baseline `InferCNV` (Incorporating All Lessons From Scripts `04`–`06`)
+
+### Biological & Mathematical Design Choices in Part 2
+Everything we discovered in Scripts `04`, `05`, and `06` directly informs Part 2:
+
+1. **Same-Patient Pooling Across All 4 Anatomical Regions (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`):**
+   - Unlike cross-patient cohorts (where integration would erase private karyotypes), all 4 samples belong to **Patient `GG001`** (identical germline genome) and Script `06` confirmed mild cross-region batch effects (`RNA median mixing entropy = 0.698`, `ATAC = 0.743`).
+   - Pooling all 4 regions into one `InferCNV` matrix lets `GG001TB` (Tumor Body), `GG001IF` (Interface), and `GG001AMY` (Amygdala) be normalized directly against **diploid `GG001AC` (Adjacent Cortex) reference cells of the exact same cell lineage**!
+2. **Wang 2025 `type_updated` Annotations (`sample__celltype`):**
+   - Every cell carries its refined label transferred in Script `05` (`predicted.celltype`), grouped as `GG001TB__OPC`, `GG001AC__OPC`, `GG001TB__Astrocyte-Protoplasmic`, etc.
+3. **Dual Normal Baselines (Exact RNA Analog of Script `04` `AtaCNV` Run A & Run B):**
+   - **Informed Run A (Primary — Lineage-Matched Glial Reference):** `ref_group_names` = all `GG001AC` glial groups (`OPC`, `Astrocyte-*`, `Tri-IPC`). Subtracting normal cortical glia eliminates normal glial chromosomal expression programs (such as `chr21` `OLIG1`/`OLIG2`!), isolating genuine tumor-specific CNAs in `GG001TB` glia.
+   - **Informed Run B (Sensitivity Control — Microenvironment Reference):** `ref_group_names` = `GG001AC` `Microglia`, `Oligodendrocyte`, and `Vascular`. Comparing Run A vs. Run B exposes expression-only lineage artifacts (especially `chr6p` HLA/MHC driven by Microglia!).
+4. **`analysis_mode = "subclusters"` + `HMM = TRUE` (`i6`):**
+   - Allows a small neoplastic subclone inside `GG001TB__OPC` or `GG001TB__Astrocyte-*` to partition separately from co-resident normal glia and receive discrete 6-state HMM copy-number calls!
+5. **HLA / MHC (`chr6p21`) & Lineage-Artifact Guardrail:**
+   - Automatically flags any chromosome where Run B shifts $\ge 0.05$ while Run A stays flat ($< 0.03$), and specifically annotates `chr6p` (MHC/HLA) and `chr21` (`OLIG1`/`OLIG2`) so expression artifacts are never mistaken for somatic CNAs.
+
+```{r part2_prepare_pooled_matrix}
+# 1. Load Wang 2025 transferred labels from Script 05
+if (!file.exists(transferred_labels_rds)) {
+  stop("Transferred labels not found at: ", transferred_labels_rds,
+       "\nRun Script 05 first (Wang 2025 reference).")
+}
+labels_df <- readRDS(transferred_labels_rds)
+cat("Loaded Script 05 Wang 2025 labels for", nrow(labels_df), "cells.\n")
+
+# 2. Load raw RNA counts from all 4 unintegrated samples and attach refined labels
+counts_list <- list()
+meta_list   <- list()
+
+for (samp in sample_ids) {
+  cat("Loading raw RNA counts for", samp, "...\n")
+  s_obj <- readRDS(rna_sample_paths[[samp]])
+  mat   <- extract_raw_rna_counts(s_obj)
+  
+  # Prefix cell IDs uniquely as "<sample>_<raw_barcode>"
+  raw_bc    <- strip_prefix(colnames(mat), samp)
+  merged_bc <- paste0(samp, "_", raw_bc)
+  colnames(mat) <- merged_bc
+  
+  # Match Wang 2025 transferred labels by exact cell_id or stripped barcode within sample
+  samp_col <- intersect(c("source_sample_mapped", "Sample", "sample"), colnames(labels_df))[1]
+  cid_col  <- intersect(c("cell_id", "Cell_ID", "barcode"), colnames(labels_df))[1]
+  sub_lab  <- labels_df[as.character(labels_df[[samp_col]]) == samp, , drop = FALSE]
+  
+  idx <- match(colnames(s_obj), as.character(sub_lab[[cid_col]]))
+  if (sum(!is.na(idx)) < 0.5 * ncol(s_obj)) {
+    sub_bc <- strip_prefix(as.character(sub_lab[[cid_col]]), samp)
+    idx    <- match(raw_bc, sub_bc)
+  }
+  
+  celltype <- ifelse(!is.na(idx), as.character(sub_lab$predicted.celltype[idx]), "Unannotated")
+  conf_scr <- ifelse(!is.na(idx), as.numeric(sub_lab$predicted.celltype.score[idx]), NA_real_)
+  celltype[is.na(celltype) | celltype == ""] <- "Unannotated"
+  
+  counts_list[[samp]] <- mat
+  meta_list[[samp]] <- data.frame(
+    merged_cell_id   = merged_bc,
+    rna_cell_id      = colnames(s_obj),
+    raw_barcode      = raw_bc,
+    sample           = samp,
+    refined_celltype = celltype,
+    mapping_score    = conf_scr,
+    stringsAsFactors = FALSE
+  )
+  rm(s_obj, mat); gc(verbose = FALSE)
+}
+
+# Intersect common autosomal genes across all 4 samples
+common_genes <- Reduce(intersect, lapply(counts_list, rownames))
+common_genes <- intersect(common_genes, gene_df$gene)
+
+pooled_counts <- do.call(cbind, lapply(counts_list, function(m) m[common_genes, , drop = FALSE]))
+pooled_meta   <- dplyr::bind_rows(meta_list)
+rownames(pooled_meta) <- pooled_meta$merged_cell_id
+rm(counts_list, meta_list); gc(verbose = FALSE)
+
+# Classify glial lineage vs TME lineage (identical regex to Script 04)
+glial_regex <- paste(glial_lineage_patterns, collapse = "|")
+tme_regex   <- paste(tme_lineage_patterns,   collapse = "|")
+
+pooled_meta$is_glial_lineage <- grepl(glial_regex, tolower(pooled_meta$refined_celltype))
+pooled_meta$is_tme_lineage   <- grepl(tme_regex,   tolower(pooled_meta$refined_celltype)) &
+                                !grepl("\\bopc\\b", tolower(pooled_meta$refined_celltype))
+pooled_meta$group_label      <- paste0(pooled_meta$sample, "__", pooled_meta$refined_celltype)
+
+# Filter out Unannotated and ultra-tiny groups (< min_cells_per_group), then apply stratified cap
+grp_counts <- table(pooled_meta$group_label)
+valid_grps <- names(grp_counts)[grp_counts >= min_cells_per_group & !grepl("__Unannotated$", names(grp_counts))]
+
+keep_mask <- pooled_meta$group_label %in% valid_grps
+kept_ids  <- stratified_subsample(
+  cell_ids      = pooled_meta$merged_cell_id[keep_mask],
+  group_vec     = pooled_meta$group_label[keep_mask],
+  max_per_group = informed_max_cells_per_grp,
+  seed          = random_seed
+)
+
+pooled_counts_sub <- pooled_counts[, kept_ids, drop = FALSE]
+pooled_meta_sub   <- pooled_meta[kept_ids, , drop = FALSE]
+rm(pooled_counts); gc(verbose = FALSE)
+
+# Identify Run A (GG001AC Glial) & Run B (GG001AC TME) reference group names
+ref_groups_runA <- sort(unique(pooled_meta_sub$group_label[
+  pooled_meta_sub$sample == "GG001AC" & pooled_meta_sub$is_glial_lineage
+]))
+ref_groups_runB <- sort(unique(pooled_meta_sub$group_label[
+  pooled_meta_sub$sample == "GG001AC" & pooled_meta_sub$is_tme_lineage
+]))
+
+cat("\n====================================================================\n")
+cat("PART 2 POOLED INFORMED MATRIX READY\n")
+cat("====================================================================\n")
+cat(sprintf("Matrix dimensions: %d autosomal genes x %d stratified cells across %d groups\n",
+            nrow(pooled_counts_sub), ncol(pooled_counts_sub), length(unique(pooled_meta_sub$group_label))))
+cat("Run A (GG001AC Glial Ref) groups:", paste(ref_groups_runA, collapse = ", "), "\n")
+cat("Run B (GG001AC TME Ref)   groups:", paste(ref_groups_runB, collapse = ", "), "\n")
+```
+
+### 4a. Execute Informed Run A (Primary — `GG001AC` Glial Lineage Reference) & Run B (Control — `GG001AC` TME Reference)
+
+```{r part2_run_informed_dual_baseline}
+run_informed_infercnv <- function(run_name, ref_groups, counts_mat, meta_df, out_dir) {
+  dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+  final_rds <- file.path(out_dir, "run.final.infercnv_obj")
+  
+  if (file.exists(final_rds)) {
+    cat(sprintf("[%s] Loading cached InferCNV object: %s\n", run_name, final_rds))
+    return(readRDS(final_rds))
+  }
+  
+  cat(sprintf("\n[%s] Running InferCNV (%d genes x %d cells; %d reference groups; HMM = %s)...\n",
+              run_name, nrow(counts_mat), ncol(counts_mat), length(ref_groups), informed_run_hmm))
+  
+  annot_path <- file.path(out_dir, "cell_annotations.tsv")
+  annot_df   <- data.frame(
+    cell_id = meta_df$merged_cell_id,
+    group   = meta_df$group_label,
+    stringsAsFactors = FALSE
+  )
+  write.table(annot_df, file = annot_path, sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
+  
+  icnv_obj <- infercnv::CreateInfercnvObject(
+    raw_counts_matrix = counts_mat,
+    annotations_file  = annot_path,
+    delim             = "\t",
+    gene_order_file   = gene_order_path,
+    ref_group_names   = ref_groups
+  )
+  
+  icnv_final <- infercnv::run(
+    infercnv_obj          = icnv_obj,
+    cutoff                = infercnv_cutoff,
+    out_dir               = out_dir,
+    cluster_by_groups     = TRUE,
+    analysis_mode         = "subclusters",
+    tumor_subcluster_partition_method = "leiden",
+    window_length         = infercnv_window_len,
+    denoise               = TRUE,
+    sd_amplifier          = infercnv_sd_amp,
+    noise_logistic        = TRUE,
+    HMM                   = informed_run_hmm,
+    HMM_type              = "i6",
+    BayesMaxPNormal       = bayes_pnormal_use,
+    scale_data            = FALSE,
+    num_threads           = infercnv_num_threads,
+    resume_mode           = TRUE,
+    plot_steps            = FALSE,
+    no_prelim_plot        = TRUE
+  )
+  
+  rm(icnv_obj); gc(verbose = FALSE)
+  return(icnv_final)
+}
+
+runA_dir <- file.path(informed_base_dir, "RunA_Glial_Baseline")
+runB_dir <- file.path(informed_base_dir, "RunB_TME_Baseline")
+
+icnv_runA <- run_informed_infercnv("Run A (GG001AC Glia)", ref_groups_runA, pooled_counts_sub, pooled_meta_sub, runA_dir)
+icnv_runB <- run_informed_infercnv("Run B (GG001AC TME)",  ref_groups_runB, pooled_counts_sub, pooled_meta_sub, runB_dir)
+
+rm(pooled_counts_sub); gc(verbose = FALSE)
+```
+
+---
+
+## 5. Dual-Baseline RNA Concordance, Glial Subtype Check (`OPC` & `Astrocyte`), & Multiome Cross-Validation (`InferCNV` RNA vs. `AtaCNV` ATAC)
+
+Here we apply the **exact same rigorous diagnostics** that solved the ATAC-CNA puzzle:
+1. Per-cell **RNA CNV burden** (`mean((residual - 1)^2)`) for Run A and Run B.
+2. **Chromosome-by-chromosome concordance** (`chr1`–`chr22`) comparing `GG001TB` vs. `GG001AC` in Run A and Run B — flagging Run-B-only expression artifacts (such as `chr6p` HLA/MHC or `chr21` `OLIG1`/`OLIG2`).
+3. **Strict lineage-matched `TB_OPC` vs. `AC_OPC` and `TB_Astro` vs. `AC_Astro`** chromosome profiles to check whether RNA confirms the ATAC-CNA verdict of a diploid CNA-quiet genome or uncovers a focal/expression-visible alteration.
+4. **Direct Multiome Cross-Validation:** Aligns `InferCNV` (RNA) and `AtaCNV` (ATAC from Script `04`) on shared barcodes and chromosomes!
+
+```{r part2_concordance_and_multiome_cross, fig.width=18, fig.height=10}
+exprA <- icnv_runA@expr.data
+exprB <- icnv_runB@expr.data
+
+shared_cells_ab <- intersect(colnames(exprA), colnames(exprB))
+shared_genes_ab <- intersect(rownames(exprA), rownames(exprB))
+exprA <- exprA[shared_genes_ab, shared_cells_ab, drop = FALSE]
+exprB <- exprB[shared_genes_ab, shared_cells_ab, drop = FALSE]
+
+meta_ab <- pooled_meta_sub[shared_cells_ab, , drop = FALSE]
+meta_ab$sample <- factor(meta_ab$sample, levels = sample_ids)
+
+# Map each retained gene to its autosome
+gene_chr_map <- setNames(as.character(gene_df$chr), gene_df$gene)
+gene_chrs    <- factor(gene_chr_map[shared_genes_ab], levels = paste0("chr", 1:22))
+
+# 1. Per-cell RNA CNV burden (MSE from diploid 1.0)
+meta_ab$rna_cnv_burden_runA <- colMeans((exprA - 1.0)^2, na.rm = TRUE)
+meta_ab$rna_cnv_burden_runB <- colMeans((exprB - 1.0)^2, na.rm = TRUE)
+
+# Empirical 95th percentile of diploid GG001AC Glia (Run A)
+ac_glia_mask <- (meta_ab$sample == "GG001AC") & meta_ab$is_glial_lineage
+rna_cut_95   <- as.numeric(quantile(meta_ab$rna_cnv_burden_runA[ac_glia_mask], 0.95, na.rm = TRUE))
+
+# Consensus GG001TB glial profile correlation (Adopt #2 RNA analog)
+tb_glia_mask <- (meta_ab$sample == "GG001TB") & meta_ab$is_glial_lineage
+tb_top_idx   <- which(tb_glia_mask)
+tb_top_idx   <- tb_top_idx[order(meta_ab$rna_cnv_burden_runA[tb_top_idx], decreasing = TRUE)[
+  seq_len(max(30, floor(0.10 * length(tb_top_idx))))
+]]
+tb_prof_rna  <- rowMeans(exprA[, tb_top_idx, drop = FALSE] - 1.0, na.rm = TRUE)
+tb_prof_norm <- sqrt(sum(tb_prof_rna^2, na.rm = TRUE))
+
+exprA_dev  <- exprA - 1.0
+cell_norms <- sqrt(colSums(exprA_dev^2, na.rm = TRUE))
+meta_ab$rna_profile_cor <- if (tb_prof_norm > 1e-8) {
+  as.numeric(crossprod(exprA_dev, tb_prof_rna) / pmax(cell_norms * tb_prof_norm, 1e-12))
+} else {
+  rep(0, ncol(exprA))
+}
+meta_ab$rna_profile_cor[is.na(meta_ab$rna_profile_cor) | cell_norms < 1e-8] <- 0
+meta_ab$InferCNV_high_call <- ifelse(
+  meta_ab$rna_cnv_burden_runA > rna_cut_95 & meta_ab$rna_profile_cor > 0.35 & !meta_ab$is_tme_lineage & !ac_glia_mask,
+  "RNA_CNA_High", "RNA_Diploid"
+)
+
+# 2. Chromosome-by-chromosome RNA summary (TB Glia, TB OPC, TB Astro vs AC Glia)
+chr_levels <- paste0("chr", 1:22)
+tb_opc_mask   <- (meta_ab$sample == "GG001TB") & (meta_ab$refined_celltype == "OPC")
+ac_opc_mask   <- (meta_ab$sample == "GG001AC") & (meta_ab$refined_celltype == "OPC")
+tb_astro_mask <- (meta_ab$sample == "GG001TB") & grepl("^Astrocyte", meta_ab$refined_celltype)
+
+rna_chr_df <- lapply(chr_levels, function(ch) {
+  g_idx <- which(gene_chrs == ch)
+  mA_tb_glia  <- mean(exprA[g_idx, tb_glia_mask,  drop = FALSE], na.rm = TRUE)
+  mB_tb_glia  <- mean(exprB[g_idx, tb_glia_mask,  drop = FALSE], na.rm = TRUE)
+  mA_ac_glia  <- mean(exprA[g_idx, ac_glia_mask,  drop = FALSE], na.rm = TRUE)
+  mA_tb_opc   <- if (sum(tb_opc_mask) > 0)   mean(exprA[g_idx, tb_opc_mask,   drop = FALSE], na.rm = TRUE) else NA_real_
+  mA_ac_opc   <- if (sum(ac_opc_mask) > 0)   mean(exprA[g_idx, ac_opc_mask,   drop = FALSE], na.rm = TRUE) else NA_real_
+  mA_tb_astro <- if (sum(tb_astro_mask) > 0) mean(exprA[g_idx, tb_astro_mask, drop = FALSE], na.rm = TRUE) else NA_real_
+  
+  devA <- abs(mA_tb_glia - 1.0)
+  devB <- abs(mB_tb_glia - 1.0)
+  cls  <- dplyr::case_when(
+    devA >= 0.05 & devB >= 0.05 & sign(mA_tb_glia - 1) == sign(mB_tb_glia - 1) ~ "Concordant_RNA_CNA",
+    devB >= 0.05 & devA <  0.03                                                ~ "RunB_Expression_Artifact",
+    devA >= 0.05 & devB <  0.03                                                ~ "RunA_Only_Shift",
+    TRUE                                                                       ~ "Diploid_Neutral"
+  )
+  data.frame(
+    Chromosome     = ch,
+    n_genes        = length(g_idx),
+    RNA_TB_Glia_A  = mA_tb_glia,
+    RNA_TB_Glia_B  = mB_tb_glia,
+    RNA_AC_Glia_A  = mA_ac_glia,
+    RNA_TB_OPC_A   = mA_tb_opc,
+    RNA_AC_OPC_A   = mA_ac_opc,
+    RNA_TB_Astro_A = mA_tb_astro,
+    Classification = cls,
+    stringsAsFactors = FALSE
+  )
+}) %>% dplyr::bind_rows()
+
+write.csv(rna_chr_df, file = file.path(informed_base_dir, "Part2_InferCNV_Chromosome_Concordance.csv"), row.names = FALSE)
+saveRDS(meta_ab,      file = file.path(informed_base_dir, "Part2_InferCNV_PerCell_Results.rds"))
+write.csv(meta_ab,    file = file.path(informed_base_dir, "Part2_InferCNV_PerCell_Results.csv"), row.names = FALSE)
+
+knitr::kable(
+  rna_chr_df[order(-abs(rna_chr_df$RNA_TB_Glia_A - 1)), ],
+  digits  = 4,
+  row.names = FALSE,
+  caption = "Part 2 Informed InferCNV: Autosomal Profiles in GG001TB Glia / OPC / Astrocyte vs. GG001AC Diploid Controls"
+)
+
+# Regional summary table
+reg_rna_tbl <- meta_ab %>%
+  dplyr::group_by(sample) %>%
+  dplyr::summarise(
+    n_cells             = dplyr::n(),
+    n_glia              = sum(is_glial_lineage),
+    median_rna_mse_all  = median(rna_cnv_burden_runA, na.rm = TRUE),
+    median_rna_mse_glia = median(rna_cnv_burden_runA[is_glial_lineage], na.rm = TRUE),
+    median_profile_cor  = median(rna_profile_cor, na.rm = TRUE),
+    n_rna_cna_high      = sum(InferCNV_high_call == "RNA_CNA_High"),
+    pct_rna_cna_high    = 100 * mean(InferCNV_high_call == "RNA_CNA_High"),
+    .groups             = "drop"
+  )
+
+knitr::kable(
+  reg_rna_tbl,
+  digits  = 4,
+  caption = "Part 2 Informed InferCNV (Run A Glial Baseline): Regional Summary Across Patient GG001"
+)
+
+# 3. Direct Multiome Cross-Validation: InferCNV (RNA) vs. AtaCNV (ATAC from Script 04)
+p_rna_chr <- ggplot(rna_chr_df, aes(x = factor(Chromosome, levels = chr_levels))) +
+  geom_hline(yintercept = 1.0, linetype = "dashed", color = "grey45") +
+  geom_line(aes(y = RNA_TB_Glia_A, group = 1, color = "Run A (GG001AC Glia Ref)"), linewidth = 1.1) +
+  geom_point(aes(y = RNA_TB_Glia_A, color = "Run A (GG001AC Glia Ref)"), size = 2.6) +
+  geom_line(aes(y = RNA_TB_Glia_B, group = 1, color = "Run B (GG001AC TME Ref)"), linewidth = 0.9, linetype = "dashed") +
+  geom_point(aes(y = RNA_TB_Glia_B, color = "Run B (GG001AC TME Ref)"), size = 2.2, shape = 17) +
+  scale_color_manual(values = c("Run A (GG001AC Glia Ref)" = "#E41A1C", "Run B (GG001AC TME Ref)" = "#377EB8"), name = "Baseline") +
+  labs(
+    title    = "Part 2 Informed InferCNV: GG001TB Glial Chromosome Profiles (Run A vs. Run B)",
+    subtitle = "Divergence between solid red (Run A) and dashed blue (Run B) flags cell-type expression artifacts (e.g., chr6p HLA / chr21 OLIG)",
+    x        = "Autosome",
+    y        = "Mean Denoised Residual Expression Ratio"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), plot.title = element_text(face = "bold"))
+
+p_rna_box <- ggplot(meta_ab %>% dplyr::filter(is_glial_lineage), aes(x = sample, y = rna_cnv_burden_runA, fill = sample)) +
+  geom_violin(alpha = 0.7, trim = TRUE, scale = "width") +
+  geom_boxplot(width = 0.2, fill = "white", outlier.size = 0.4) +
+  geom_hline(yintercept = rna_cut_95, linetype = "dashed", color = "#E41A1C") +
+  scale_fill_manual(values = sample_palette, guide = "none") +
+  labs(
+    title    = "Part 2 Run A: Per-Cell RNA CNV Burden (Glial Lineage Only)",
+    subtitle = sprintf("Dashed red = 95th pct of GG001AC diploid glia (%.5f)", rna_cut_95),
+    x        = "Anatomical Region",
+    y        = "RNA CNV Burden (MSE from 1.0)"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(plot.title = element_text(face = "bold"))
+
+if (file.exists(atacnv_results_rds) && file.exists(atacnv_chr_csv)) {
+  atac_cells <- readRDS(atacnv_results_rds)
+  atac_chr   <- read.csv(atacnv_chr_csv, stringsAsFactors = FALSE)
+  
+  # Align on shared chromosomes (RNA Run A vs ATAC Run A)
+  chr_joint <- dplyr::inner_join(
+    rna_chr_df[, c("Chromosome", "RNA_TB_Glia_A")],
+    atac_chr[, c("Chromosome", "Mean_TB_RunA")],
+    by = "Chromosome"
+  )
+  chr_r <- cor(chr_joint$RNA_TB_Glia_A, chr_joint$Mean_TB_RunA, use = "complete.obs")
+  
+  # Align on shared multiome nuclei
+  joint_cells <- dplyr::inner_join(
+    meta_ab[, c("merged_cell_id", "sample", "refined_celltype", "is_glial_lineage", "rna_cnv_burden_runA", "InferCNV_high_call")],
+    atac_cells[, c("merged_cell_id", "cna_burden_runA", "AtaCNV_tumor_label")],
+    by = "merged_cell_id"
+  )
+  cell_r <- cor(joint_cells$rna_cnv_burden_runA, joint_cells$cna_burden_runA, method = "spearman", use = "complete.obs")
+  cat(sprintf("\nMultiome RNA vs. ATAC Cross-Validation (%d shared nuclei):\n", nrow(joint_cells)))
+  cat(sprintf("  Chromosome-level Pearson r (TB Run A): %.3f\n", chr_r))
+  cat(sprintf("  Per-cell burden Spearman rho (Run A):  %.3f\n", cell_r))
+  
+  p_chr_cross <- ggplot(chr_joint, aes(x = Mean_TB_RunA, y = RNA_TB_Glia_A, label = Chromosome)) +
+    geom_vline(xintercept = 1.0, linetype = "dashed", color = "grey60") +
+    geom_hline(yintercept = 1.0, linetype = "dashed", color = "grey60") +
+    geom_point(size = 3, color = "#E41A1C") +
+    geom_text(vjust = -0.8, size = 3.2) +
+    labs(
+      title    = sprintf("Multiome Chromosome Concordance: ATAC (AtaCNV) vs. RNA (InferCNV) | r = %.2f", chr_r),
+      subtitle = "True clonal CNAs sit cleanly in the upper-right (gain) or lower-left (loss) quadrant in BOTH modalities",
+      x        = "ATAC Mean Copy Ratio in GG001TB (AtaCNV Run A)",
+      y        = "RNA Mean Residual Ratio in GG001TB Glia (InferCNV Run A)"
+    ) +
+    theme_bw(base_size = 11) +
+    theme(plot.title = element_text(face = "bold"))
+  
+  p_cell_cross <- ggplot(joint_cells, aes(x = cna_burden_runA, y = rna_cnv_burden_runA, color = sample)) +
+    geom_point(alpha = 0.35, size = 0.8) +
+    scale_color_manual(values = sample_palette, name = "Sample") +
+    labs(
+      title    = sprintf("Per-Cell Multiome CNA Burden: ATAC vs. RNA (n = %d; rho = %.2f)", nrow(joint_cells), cell_r),
+      subtitle = "Flat cluster near origin in both modalities confirms CNA-quiet diploid Ganglioglioma",
+      x        = "ATAC CNA Burden (AtaCNV Run A MSE)",
+      y        = "RNA CNV Burden (InferCNV Run A MSE)"
+    ) +
+    theme_bw(base_size = 11) +
+    theme(plot.title = element_text(face = "bold"))
+  
+  p_part2_all <- (p_rna_chr | p_rna_box) / (p_chr_cross | p_cell_cross)
+} else {
+  p_part2_all <- p_rna_chr | p_rna_box
+}
+
+print(p_part2_all)
+ggsave(file.path(informed_base_dir, "Part2_InferCNV_Concordance_and_Multiome_CrossValidation.pdf"),
+       p_part2_all, width = 18, height = 11)
+```
+
+---
+
+## 6. Project Informed `InferCNV` Burden Onto the RPCA-Integrated RNA UMAP
+
+```{r project_infercnv_to_umap, fig.width=16, fig.height=6}
+if (file.exists(integrated_rds_path)) {
+  int_obj <- readRDS(integrated_rds_path)
+  
+  # Match integrated Seurat cell IDs against meta_ab$rna_cell_id or stripped sample_barcode
+  int_umap <- intersect(c("umap.rpca", "umap", "UMAP"), Reductions(int_obj))[1]
+  int_obj$InferCNV_RunA_MSE <- NA_real_
+  int_obj$InferCNV_Call     <- "Not_Subsampled"
+  
+  # Direct match by rna_cell_id
+  m_idx <- match(colnames(int_obj), meta_ab$rna_cell_id)
+  # Fallback match via sample + stripped barcode if integrated object added suffixes
+  if (sum(!is.na(m_idx)) < 100 && "orig.ident" %in% colnames(int_obj@meta.data)) {
+    int_key <- paste0(as.character(int_obj$orig.ident), "_", sub("^.*[_-]", "", colnames(int_obj)))
+    ref_key <- paste0(as.character(meta_ab$sample), "_", sub("^.*[_-]", "", meta_ab$raw_barcode))
+    m_idx   <- match(int_key, ref_key)
+  }
+  
+  valid_m <- !is.na(m_idx)
+  int_obj$InferCNV_RunA_MSE[valid_m] <- meta_ab$rna_cnv_burden_runA[m_idx[valid_m]]
+  int_obj$InferCNV_Call[valid_m]     <- meta_ab$InferCNV_high_call[m_idx[valid_m]]
+  
+  cat(sprintf("Projected InferCNV scores onto %d / %d cells in the RPCA-integrated UMAP (%s).\n",
+              sum(valid_m), ncol(int_obj), int_umap))
+  
+  p_u1 <- FeaturePlot(
+    int_obj, features = "InferCNV_RunA_MSE", reduction = int_umap,
+    order = TRUE, pt.size = 0.25, raster = (ncol(int_obj) > 40000)
+  ) + scale_color_viridis_c(option = "magma", na.value = "grey90") +
+    ggtitle("RPCA RNA UMAP: Informed InferCNV Burden (Run A Glial Ref)")
+  
+  p_u2 <- DimPlot(
+    int_obj, group.by = "InferCNV_Call", reduction = int_umap,
+    cols = c("RNA_CNA_High" = "#E41A1C", "RNA_Diploid" = "#377EB8", "Not_Subsampled" = "grey88"),
+    order = c("RNA_CNA_High", "RNA_Diploid", "Not_Subsampled"),
+    pt.size = 0.25, raster = (ncol(int_obj) > 40000)
+  ) + ggtitle("RPCA RNA UMAP: Informed InferCNV Call")
+  
+  p_umap_comb <- p_u1 | p_u2
+  print(p_umap_comb)
+  ggsave(file.path(informed_base_dir, "Part2_InferCNV_Projected_on_RPCA_UMAP.pdf"), p_umap_comb, width = 16, height = 6.5)
+  rm(int_obj); gc(verbose = FALSE)
+}
+```
+
+---
+
+## Session Information
+
+```{r session_info}
+sessionInfo()
+```

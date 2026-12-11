@@ -4,7 +4,22 @@ All notable changes, architectural updates, and code modifications for this repo
 
 ---
 
-## [Current - 2026-12-10]
+## [Current - 2026-12-11]
+### Added
+- **`07_InferCNV_scRNA_Naive_vs_Informed.Rmd`**: Standalone snRNA-seq copy-number inference notebook pairing a complete beginner's reference guide to `InferCNV` (`CreateInfercnvObject`, `run`, `cutoff`, `window_length`, `denoise`, `HMM = "i6"`, `BayesMaxPNormal`, `analysis_mode`) with two contrasting implementations:
+  - **Part 1 (Naive / Innocent Per-Sample Mode):** Runs each sample (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`) independently on unsupervised `seurat_clusters` with `ref_group_names = NULL` (reference-free global mean baseline) to illustrate cell-type expression artifacts.
+  - **Part 2 (Biologically Informed Pooled Dual-Baseline Mode + Multiome Consensus):** Pools all 4 matched Patient `GG001` regions with Wang 2025 `type_updated` labels (`sample__celltype`), builds a deterministic autosomal `hg38` gene-order table (`chr1`–`chr22`) from `EnsDb.Hsapiens.v86`, runs Dual Baselines (**Run A:** `GG001AC` Glial lineage vs. **Run B:** `GG001AC` TME) with `analysis_mode = "subclusters"` and `i6` HMM (auto-detecting `rjags`), cross-validates RNA (`InferCNV`) against ATAC (`AtaCNV` from Script `04`), and projects scores onto the RPCA-integrated RNA UMAP.
+- **`08_Ganglioglioma_Neoplastic_RNA_ATAC_Profiling.Rmd`**: Standalone paired Multiome (RNA + ATAC) neoplastic state profiling notebook tailored for CNA-quiet WHO Grade 1 Ganglioglioma:
+  - **Part 1 (RNA):** Scores 5 Ganglioglioma modules (`GG_CD34_Progenitor`, `MAPK_ERK_Activation`, `GG_Glioneuronal_OPC`, `Dysplastic_Ganglion_Neuron`, `Senescence_OIS`), isolates pathognomonic extravascular `CD34+` cells (masking `Vascular`), and runs a size-normalized cluster-level `GG001TB` vs. `GG001AC` enrichment + low-reference-confidence screen.
+  - **Part 2 (ATAC):** Reuses Script `06` cached 4-sample consensus ATAC objects to quantify promoter + gene-body chromatin accessibility over MAPK/CD34 loci and GC-matched `chromVAR` TF motif activity for MAPK-downstream AP-1 (`FOS`/`JUN`), ETS (`ETV4`/`ETV5`/`ELK1`/`ETS1`), and glioneuronal (`SOX9`/`SOX2`/`SOX10`/`OLIG2`/`ASCL1`) regulators.
+  - **Part 3 (Joint Multiome Result UMAPs):** Computes lineage-matched `GG001AC`-calibrated z-scores combining RNA + ATAC readouts, calls `Neoplastic_Multiome_High` vs. `Neoplastic_Candidate_RNA` vs. `Non_Neoplastic`, and displays paired **RNA Result UMAPs** and **ATAC Result UMAPs** (combined and split by region).
+
+### Changed
+- **Updated `ANALYSIS_REPORT.md`**: Logged the final Dual-Baseline `AtaCNV` chromosome concordance (`0/22` autosomal CNAs; `chr21` flagged as `RunB_Chromatin_Artifact`) and per-cell-type `AC_OPC` vs. `TB_All_OPC` vs. `TB_All_Astro` vs. `TB_21_FlaggedOPC` diagnostic confirming Patient `GG001` is CNA-quiet diploid at 1 Mbp ATAC resolution (`chr21` shift reflects `OLIG1`/`OLIG2` OPC chromatin openness).
+
+---
+
+## [2026-12-10]
 ### Changed
 - **Upgraded `04_ATAC_CNA_Inference.Rmd` with Dual-Baseline Architecture, Profile Correlation, CNA-Quiet Guardrail & Multi-Chromosome Comparison:**
   - **Adopt #1 (Dual Baseline):** Runs **Run A (`GG001AC` Astrocyte + OPC + Tri-IPC glial baseline)** alongside **Run B (`GG001AC` Microglia + Vascular + Oligodendrocytes, auto-reusing cached Run B `.rds` files)**, computes per-cell Pearson/Spearman concordance, and flags Run-B-only chromatin-accessibility artifacts (`DualBaseline_Chromosome_Concordance.csv`).

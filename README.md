@@ -115,9 +115,73 @@ flowchart TD
 
 ---
 
-### 4. Supporting Cluster Scripts & Documentation
+### 4. Downstream Multi-Sample Analysis Modules (`03`–`08`)
+
+#### `03_Figure1E_TriModal_TF_Validation.Rmd` — Tri-Modal Signature TF Validation (Wang et al. *Nature* 2025, Fig. 1e)
+* **Purpose:** Validates single-nucleus multiome concordance by aligning three molecular readouts across cell types for the top 10–15 data-driven lineage-defining Transcription Factors (`FindAllMarkers` $\cap$ `JASPAR2020` $\cap$ `EnsDb.Hsapiens.v86`):
+  1. **Left Panel (RNA DotPlot):** Fraction of cells expressing (`%`) and `[0, 1]` min–max normalized mean RNA expression.
+  2. **Middle Panel (ATAC Promoter Accessibility):** `Signac::CoveragePlot()` tracks centered at each TF's canonical TSS ($\pm 1.5\text{ kb}$).
+  3. **Right Panel (`chromVAR` Motif Activity):** `[0, 1]` min–max normalized genome-wide `JASPAR2020` motif deviation heatmap (includes `run_chromvar_compat()` for `Signac >= 1.16.0`).
+
+#### `04_ATAC_CNA_Inference.Rmd` — Joint 4-Sample Dual-Baseline ATAC-CNA (`XiDsLab/AtaCNV`)
+* **Purpose:** Pools 1 Mbp `hg38` ATAC fragment counts across all 4 matched Patient `GG001` regions (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`) and runs **Dual-Baseline `AtaCNV`** using Wang 2025 `type_updated` labels:
+  - **Run A (Primary — Glial Lineage Baseline):** `GG001AC` `Astrocyte-*`, `OPC`, `Tri-IPC` diploid controls.
+  - **Run B (Sensitivity Check — TME Baseline):** `GG001AC` `Microglia`, `Oligodendrocyte`, `Vascular` controls (auto-flags Run-B-only lineage chromatin artifacts such as `chr21` `OLIG1`/`OLIG2`).
+  - Computes clonal profile correlation (`tumor_profile_cor`), runs a **CNA-Quiet Ganglioglioma Guardrail**, plots Run A vs. Run B chromosome profiles (`1p`, `chr5`, `chr6`, `chr7`, `chr9`, `chr12`), and projects results onto the RPCA UMAP.
+
+#### `05_Reference_Mapping_Label_Transfer.Rmd` — Iterative `SCTransform` Reference Mapping (`Wang 2025` / `Regal`)
+* **Purpose:** Iteratively maps each unintegrated sample (`filtered_GG001{AC,IF,AMY,TB}_SCT.rds`, one chunk per sample `4a`–`4d` for memory/C-stack safety) onto `wang2025_slim.rds` (`type_updated`), transfers `predicted.celltype`, `predicted.celltype.score`, and `ref.umap` by exact cell ID onto `int_dynf_sct_rpca.Rds`, and audits low-confidence cells (`< 0.50`) across de novo clusters.
+
+#### `06_Batch_Effect_Verification_Unintegrated_RNA_ATAC.Rmd` — Unintegrated RNA & Consensus-Peak ATAC Batch Check
+* **Purpose:** Embeds all 4 samples into shared **unintegrated** UMAP spaces (no RPCA/Harmony/rLSI) for both RNA and consensus-peak ATAC (`GenomicRanges::reduce()` + `Signac::FeatureMatrix()`), colors by Sample of Origin, Transferred Label, and `ScType`, and computes cluster-level normalized Shannon sample-mixing entropy. Also caches `consensus_4sample_ATAC_peaks.rds` and `consensus_atac_<samp>.rds` for downstream 4-sample ATAC scripts.
+
+---
+
+#### `07_InferCNV_scRNA_Naive_vs_Informed.Rmd` — snRNA-seq Copy Number Inference (`InferCNV`: Naive vs. Biologically Informed)
+* **How `InferCNV` Works:** Uses raw integer snRNA-seq UMI counts (`"RNA"` `counts` layer — never `SCT` or log-normalized values), orders expressed genes along `chr1`–`chr22`, applies a **101-gene sliding-window moving average** (~5–10 Mbp resolution), subtracts a diploid normal reference baseline (`ref_group_names`), denoises residual noise around `1.0`, and optionally fits a 6-state Hidden Markov Model (`i6` HMM).
+* **Core Functions & Key Parameters Used:**
+  - `infercnv::CreateInfercnvObject()`: Takes `raw_counts_matrix` (sparse raw UMI counts extracted safely across Seurat v4/v5), `annotations_file` (`cell_annotations.tsv`), `gene_order_file` (`hg38_autosomal_gene_order.tsv` built automatically from `EnsDb.Hsapiens.v86` on `chr1`–`chr22` only to prevent `chrX`/`chrY` dosage artifacts), and `ref_group_names`.
+  - `infercnv::run()`:
+    - `cutoff = 0.1`: Minimum average count per gene across reference cells (standard for sparse 10x droplet/multiome data; `1.0` is for Smart-seq2).
+    - `window_length = 101`: Number of adjacent genes averaged along each chromosome (~5–10 Mbp).
+    - `cluster_by_groups = TRUE`: Clusters cells within each annotation group on `infercnv.png`.
+    - `analysis_mode`: `"samples"` in Part 1 vs. `"subclusters"` (`tumor_subcluster_partition_method = "leiden"`) in Part 2 so a neoplastic subclone inside `GG001TB__OPC` can partition separately from co-resident diploid `OPC`s.
+    - `denoise = TRUE`, `sd_amplifier = 1.5`, `noise_logistic = TRUE`: Soft-thresholds small expression fluctuations around `1.0`.
+    - `HMM = TRUE`, `HMM_type = "i6"`, `BayesMaxPNormal = 0.5` (auto-falls back to `0` if `rjags`/JAGS is absent on HPC): Calls 6 discrete copy-number states (`1` = 0 copies through `6` = >4 copies) and filters calls with >50% posterior normal probability.
+    - `scale_data = FALSE`, `resume_mode = TRUE`: Preserves fold-change amplitude and caches numbered checkpoints (`01_`–`21_`).
+* **How Script `07` Contrasts Part 1 vs. Part 2:**
+  - **Part 1 — The "Most Innocent" Implementation (Chunk 3, `part1_naive_per_sample`):**
+    - Runs each sample (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`) **independently**, using only unsupervised `seurat_clusters` and **`ref_group_names = NULL`** (reference-free global mean baseline — zero Wang 2025 annotations, zero lineage matching, zero cross-sample `GG001AC` controls).
+    - Demonstrates firsthand how subtracting a neuron-heavy sample average creates false cell-type expression bands (e.g., `chr6p` HLA in Microglia, `chr21` `OLIG1`/`OLIG2` in OPCs) even inside healthy `GG001AC`.
+  - **Part 2 — Biologically Informed Pooled Dual-Baseline + Multiome Consensus (Chunks 4–6):**
+    - **Pools all 4 matched Patient `GG001` regions** (shared germline genome + confirmed mild batch mixing in Script `06`) grouped by refined Wang 2025 `sample__celltype` labels (`informed_max_cells_per_grp = 400` stratified cap preserves rare groups while running full `subclusters` + `i6` HMM within <32 GB RAM; editable to `Inf`).
+    - Runs **Dual Baselines** mirroring Script `04` `AtaCNV`: **Run A (Primary):** `GG001AC` Glial lineage (`OPC`, `Astrocyte-*`, `Tri-IPC`) vs. **Run B (Control):** `GG001AC` TME (`Microglia`, `Oligodendrocyte`, `Vascular`).
+    - Computes Run A vs. Run B autosomal concordance (`chr1`–`chr22`), directly compares **`TB_OPC` vs. `AC_OPC`** and **`TB_Astro` vs. `AC_Astro`**, cross-validates **RNA (`InferCNV`) vs. ATAC (`AtaCNV` from Script `04`)** on shared chromosomes and shared nuclei, and projects Run A RNA CNV burden onto the RPCA-integrated RNA UMAP (`int_dynf_sct_rpca.Rds`).
+
+---
+
+#### `08_Ganglioglioma_Neoplastic_RNA_ATAC_Profiling.Rmd` — Paired Neoplastic Transcriptomic & Chromatin Profiling (RNA + ATAC)
+* **Purpose:** Built specifically to isolate neoplastic cells in a **CNA-quiet WHO Grade 1 Ganglioglioma** by combining paired RNA expression and ATAC chromatin accessibility/motif footprints across `GG001AC` $\rightarrow$ `GG001IF` $\rightarrow$ `GG001TB` (+ `GG001AMY`).
+* **Three-Part Architecture:**
+  1. **Part 1 — Transcriptomic Neoplastic Profiling (Chunk 3, RPCA-Integrated RNA UMAP):**
+     - Scores 5 curated Ganglioglioma modules via `AddModuleScore()`:
+       - **`GG_CD34_Progenitor`** (`CD34`, `VIM`, `NES`, `SOX9`, `SOX2`, `ID1`, `ID3`, `EGFR`, `PDGFRA`, `PROM1`, `HES1`, `FABP7`) + explicit **extravascular `CD34+`** detection (masking `Vascular` cells so physiological endothelial `CD34` is never miscounted).
+       - **`MAPK_ERK_Activation`** (`DUSP4`, `DUSP6`, `ETV4`, `ETV5`, `SPRY2`, `SPRY4`, `CCND1`, `FOS`, `FOSB`, `JUN`, `EGR1`, `IER2`, `PHLDA1`, `MAP2K1`, `BRAF`).
+       - **`GG_Glioneuronal_OPC`**, **`Dysplastic_Ganglion_Neuron`**, and **`Senescence_OIS`** (*BRAF* V600E oncogene-induced senescence).
+     - Runs a **data-driven cluster-level `GG001TB` vs. `GG001AC` enrichment screen** (size-normalized `log2FC`, Fisher FDR, and Wang 2025 `predicted.celltype.score` drop) and outputs a **6-panel RNA Neoplastic UMAP**, lineage-stratified regional gradient violins, and a glial marker DotPlot.
+  2. **Part 2 — Chromatin Neoplastic Profiling (Chunk 4, 4-Sample Consensus ATAC UMAP):**
+     - Reuses Script `06`'s cached 4-sample consensus ATAC objects (`consensus_atac_<samp>.rds`) with zero fragment recounting.
+     - Quantifies **promoter (`TSS - 2 kb`) + gene-body chromatin accessibility** over the MAPK & CD34/Progenitor gene sets via sparse peak-to-gene incidence multiplication.
+     - Runs fast, cached **targeted GC-matched `chromVAR` TF motif activity** for MAPK-downstream **AP-1 (`FOS::JUN`, `FOSL1`, `FOSL2`, `JUNB`, `JUND`)**, **ETS (`ETV4`, `ETV5`, `ELK1`, `ETS1`, `EGR1`)**, and **Glioneuronal (`SOX9`, `SOX2`, `SOX10`, `OLIG2`, `ASCL1`, `NFIA`, `NFIX`)** regulators, displaying a **6-panel ATAC Chromatin Neoplastic UMAP**.
+  3. **Part 3 — Lineage-Calibrated Joint Multiome Composite Score & Final Result UMAPs (Chunk 5):**
+     - Standardizes every RNA and ATAC axis **strictly relative to the exact same cell type in `GG001AC`** (excluding TME controls `Microglia`/`Vascular`/`Oligodendrocyte`), flags **`Neoplastic_Multiome_High`** (exceeding the 95th percentile of lineage-matched `GG001AC` controls in **both** RNA and ATAC), prints the regional summary table, and displays paired **RNA Result UMAPs** and **ATAC Result UMAPs** (combined and split by anatomical region).
+
+---
+
+### 5. Supporting Cluster Scripts & Documentation
 * **`test_process_and_merge_atac.Rmd`**: Interactive, single-sample R Markdown test notebook mirroring the exact analytical steps of `process_and_merge_atac.R`. Designed for stepping through in RStudio with dedicated chunks and verbose commentary to validate QC cutoffs, droplet avoidance, Azimuth annotations (`Azimuth_cellType`), and WNN parameters.
 * **`samples_template.csv`**: Template sample sheet for batch processing (`sample_id,rna_rds_path,peaks_path,fragments_path,metadata_path,azimuth_path,output_dir`).
+* **`ANALYSIS_REPORT.md`**: Living scientific notebook logging hypotheses (**H1**–**H6**), empirical `AtaCNV` Dual-Baseline & Script `06` batch-mixing diagnostics, and the biological/mathematical rationale for pipeline design decisions.
 * **`submit_multiome_batch.sh`**: SLURM batch submission script for running batch processing on cluster compute nodes.
 * **`SKILLS_BREAKDOWN_AND_RECOMMENDATIONS.md`**: Technical synthesis of ATAC skills suite, standardizing 501 bp peaks, and QC calibrations.
 * **`TODO.md`**: Project roadmap tracking downstream modules (TF Motifs/chromVAR, Enhancer-Gene Linking, Pseudobulk DARs).
@@ -165,5 +229,7 @@ flowchart TD
 | `f5f8cd1` | 2026-10-21 | `test_process_and_merge_atac.Rmd`, `README.md`, `CHANGELOG.md` | Added interactive single-sample test notebook `test_process_and_merge_atac.Rmd` reproducing batch pipeline logic step-by-step. |
 | `f86a4c2` | 2026-10-21 | `test_process_and_merge_atac.Rmd`, `process_and_merge_atac.R`, `samples_template.csv`, `README.md`, `CHANGELOG.md` | Integrated Azimuth cell-type annotations (`Azimuth_cellType`) into Seurat metadata, 4-panel diagnostic UMAPs, and sample sheets. |
 | `7e072af` | 2026-11-08 | `test_process_and_merge_atac.Rmd`, `samples_template.csv`, `README.md`, `CHANGELOG.md` | Updated RNA `.rds` input directory and filenames (`filtered_<sample_id>_RNA.rds`) for `GG001AC`, `GG001IF`, `GG001AMY`, and `GG001TB`. |
+| `922e58d` | 2026-12-10 | `03`–`06` `.Rmd`s, `ANALYSIS_REPORT.md`, `CHANGELOG.md`, `TODO.md` | Added Fig. 1e validation (`03`), Dual-Baseline `AtaCNV` (`04`), Wang 2025 reference mapping (`05`), and unintegrated RNA/ATAC batch verification (`06`). |
+| *(latest)* | 2026-12-11 | `07_InferCNV_scRNA_Naive_vs_Informed.Rmd`, `08_Ganglioglioma_Neoplastic_RNA_ATAC_Profiling.Rmd`, `ANALYSIS_REPORT.md`, `README.md`, `CHANGELOG.md`, `TODO.md` | Added Naive vs. Informed Dual-Baseline `InferCNV` (`07`), paired RNA+ATAC Ganglioglioma Neoplastic Profiling (`08`), logged CNA-quiet ATAC-CNA verdict in `ANALYSIS_REPORT.md`, and updated full module documentation in `README.md`. |
 
 > **Agent Protocol:** Before every future `git push`, this README's **Git Push & Change Log** and **File Registry** must be updated with the newest modifications.

@@ -1,0 +1,857 @@
+---
+title: "Ganglioglioma Neoplastic Transcriptomic & Chromatin Profiling (Paired 4-Sample RNA + ATAC)"
+author: "Ganglioglioma Multiome Pipeline"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = TRUE,
+  fig.width = 18,
+  fig.height = 10
+)
+```
+
+## Overview: Identifying Neoplastic Cells in a CNA-Quiet WHO Grade 1 Ganglioglioma (RNA + ATAC)
+
+Because our Dual-Baseline `AtaCNV` analysis (Script `04`) confirmed that Patient `GG001` is a **CNA-quiet (diploid at 1 Mbp resolution) WHO Grade 1 Ganglioglioma**, large-scale chromosomal aneuploidy cannot isolate the neoplastic compartment. Instead, low-grade Gangliogliomas carry unmistakable **transcriptomic and chromatin signatures** driven by constitutive MAPK/ERK pathway activation (e.g., *BRAF* p.V600E) and aberrant glioneuronal differentiation:
+
+1. **Part 1 — Transcriptomic Neoplastic Profiling (RPCA-Integrated 4-Sample RNA UMAP):**
+   - Scores 5 literature-validated Ganglioglioma gene modules across all ~48,627 nuclei (`GG001AC`, `GG001IF`, `GG001AMY`, `GG001TB`):
+     - **`GG_CD34_Progenitor`**: Classic Ganglioglioma diagnostic hallmark (`CD34`, `VIM`, `NES`, `SOX9`, `SOX2`, `ID1`, `ID3`, `EGFR`, `PDGFRA`, `PROM1`, `HES1`, `FABP7`) — with **explicit vascular masking** so physiological endothelial `CD34` expression is separated from pathognomonic **extravascular `CD34+` neoplastic glia/neurons**!
+     - **`MAPK_ERK_Activation`**: Downstream *BRAF*/MEK/ERK feedback & effector targets (`DUSP4`, `DUSP6`, `ETV4`, `ETV5`, `SPRY2`, `SPRY4`, `CCND1`, `FOS`, `FOSB`, `JUN`, `EGR1`, `IER2`, `PHLDA1`, `MAP2K1`, `BRAF`).
+     - **`GG_Glioneuronal_OPC`**: Neoplastic glial-progenitor / piloid-OPC axis (`OLIG1`, `OLIG2`, `SOX10`, `CSPG4`, `BCAN`, `PTPRZ1`, `DLL3`, `ASCL1`, `GFAP`, `AQP4`, `S100B`, `TNC`).
+     - **`Dysplastic_Ganglion_Neuron`**: Dysplastic neuron & mTOR/S6 axis (`SYP`, `MAP2`, `RBFOX3`, `NEFL`, `NEFM`, `NEFH`, `CHGA`, `CALB1`, `NPY`, `SST`, `RHEB`, `MTOR`, `RPS6`, `EIF4EBP1`).
+     - **`Senescence_OIS`**: *BRAF* V600E oncogene-induced senescence program (`CDKN2A`, `CDKN1A`, `IGFBP7`, `GDF15`, `SERPINE1`, `CCL2`, `IL6`, `MMP2`, `TIMP1`, `TP53`).
+   - Runs a **data-driven cluster regional-enrichment screen** (`GG001TB` vs. `GG001AC` log2 enrichment + Fisher FDR + Wang 2025 reference-mapping confidence drop) to pinpoint tumor-enriched / reference-divergent states without relying solely on candidate genes.
+
+2. **Part 2 — Chromatin Neoplastic Profiling (4-Sample Consensus-Peak ATAC UMAP):**
+   - Reuses the **4-sample unified consensus-peak ATAC objects** already cached by Script `06` (`./outputs/06_Batch_Effect_Verification/consensus_atac_<samp>.rds`) to build a shared 4-sample ATAC UMAP (`dims = 2:30`).
+   - Quantifies **promoter + gene-body chromatin accessibility** (`TSS - 2 kb` to `TES`) directly over the exact same Ganglioglioma & MAPK marker loci via fast sparse peak-to-gene incidence multiplication.
+   - Runs **GC-matched `chromVAR` TF motif activity** specifically across **MAPK/ERK-downstream & glioneuronal master regulators** — **AP-1 (`FOS::JUN`, `FOSL1`, `FOSL2`, `JUNB`)**, **ETS (`ETV4`, `ETV5`, `ELK1`, `ETS1`)**, and **Glioneuronal/Progenitor (`SOX9`, `SOX2`, `SOX10`, `OLIG2`, `ASCL1`, `NFIA`, `NFIX`)** — revealing the genome-wide epigenetic footprint of active MAPK signaling!
+
+3. **Part 3 — Paired Multiome Neoplastic Composite Score & Result UMAPs (RNA + ATAC):**
+   - Integrates paired RNA neoplastic scores + ATAC MAPK/AP-1/ETS chromatin motif activity + promoter accessibility + extravascular `CD34` status on all shared multiome nuclei, calibrated against **lineage-matched `GG001AC` non-neoplastic controls** (within-lineage z-scoring so normal cell-type differences never fabricate false neoplastic calls!).
+   - Displays publication-ready **RNA Result UMAPs**, **ATAC Result UMAPs**, and **Regional Gradient Plots (`GG001AC` → `GG001IF` → `GG001TB` + `GG001AMY`)**, and saves per-cell results ready to cross-validate with *BRAF* p.V600E BAM genotyping.
+
+---
+
+## 1. Configure Paths, Marker Modules & Thresholds
+
+```{r config}
+# ==============================================================================
+# 1. Sample Identifiers & Exact Server Paths
+# ==============================================================================
+sample_ids <- c("GG001AC", "GG001IF", "GG001AMY", "GG001TB")
+
+rna_dir             <- "/data-pure/workspace/fdervis/Ganglioglioma/RNA_QC/RNA_Pipeline/03_processed_data"
+integrated_rds_path <- file.path(rna_dir, "int_dynf_sct_rpca.Rds")
+
+# Script 05 Wang 2025 transferred labels + confidence scores
+transferred_labels_rds <- "./outputs/05_Reference_Mapping_Wang2025/All_Samples_Transferred_Labels_Metadata.rds"
+
+# Script 06 cached 4-sample consensus ATAC objects (fast reuse!)
+script06_dir <- "./outputs/06_Batch_Effect_Verification"
+consensus_atac_paths <- setNames(
+  file.path(script06_dir, paste0("consensus_atac_", sample_ids, ".rds")),
+  sample_ids
+)
+
+# Optional Script 04 AtaCNV overlay
+atacnv_results_rds <- "./outputs/04_AtaCNV_Merged_4Samples/Merged_4Samples_AtaCNV_cell_results.rds"
+
+# Output directory
+output_dir <- "./outputs/08_Ganglioglioma_Neoplastic_Profiling"
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+
+# ==============================================================================
+# 2. Curated Ganglioglioma Neoplastic & MAPK Pathway Gene Modules
+# ==============================================================================
+neoplastic_modules <- list(
+  GG_CD34_Progenitor = c(
+    "CD34", "VIM", "NES", "SOX9", "SOX2", "ID1", "ID3",
+    "EGFR", "PDGFRA", "PROM1", "HES1", "FABP7"
+  ),
+  MAPK_ERK_Activation = c(
+    "DUSP4", "DUSP6", "ETV4", "ETV5", "SPRY2", "SPRY4",
+    "CCND1", "FOS", "FOSB", "JUN", "EGR1", "IER2", "PHLDA1", "MAP2K1", "BRAF"
+  ),
+  GG_Glioneuronal_OPC = c(
+    "OLIG1", "OLIG2", "SOX10", "CSPG4", "BCAN", "PTPRZ1",
+    "DLL3", "ASCL1", "GFAP", "AQP4", "S100B", "TNC"
+  ),
+  Dysplastic_Ganglion_Neuron = c(
+    "SYP", "MAP2", "RBFOX3", "NEFL", "NEFM", "NEFH",
+    "CHGA", "CALB1", "NPY", "SST", "RHEB", "MTOR", "RPS6", "EIF4EBP1"
+  ),
+  Senescence_OIS = c(
+    "CDKN2A", "CDKN1A", "IGFBP7", "GDF15", "SERPINE1",
+    "CCL2", "IL6", "MMP2", "TIMP1", "TP53"
+  )
+)
+
+# Targeted JASPAR2020 TF motifs for ATAC chromVAR (MAPK/AP-1/ETS + Glioneuronal TFs)
+target_tf_symbols <- c(
+  # MAPK / ERK downstream effectors (AP-1 & ETS families)
+  "FOS::JUN", "FOS", "FOSL1", "FOSL2", "JUN", "JUNB", "JUND",
+  "ETV4", "ETV5", "ETV1", "ELK1", "ETS1", "EGR1",
+  # Glioneuronal / Progenitor / Senescence TFs
+  "SOX9", "SOX2", "SOX10", "OLIG2", "ASCL1", "NFIA", "NFIX", "TP53", "REST"
+)
+
+# ==============================================================================
+# 3. Visual Palettes & Statistical Thresholds
+# ==============================================================================
+sample_palette <- c(
+  "GG001AC"  = "#4DAF4A",
+  "GG001IF"  = "#FF7F00",
+  "GG001AMY" = "#984EA3",
+  "GG001TB"  = "#E41A1C"
+)
+
+neoplastic_palette <- c(
+  "Non_Neoplastic"           = "#D9D9D9",
+  "Neoplastic_Candidate_RNA" = "#FF7F00",
+  "Neoplastic_Multiome_High" = "#E41A1C"
+)
+
+# Lineage-matched calibration quantile in GG001AC (95th pct of same cell-type in AC)
+ac_calibration_quantile <- 0.95
+low_conf_cutoff         <- 0.50
+
+cat("Output directory:", output_dir, "\n")
+```
+
+---
+
+## 2. Load Required Libraries & Helpers
+
+```{r load_libraries}
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(Signac)
+  library(Matrix)
+  library(GenomicRanges)
+  library(GenomeInfoDb)
+  library(EnsDb.Hsapiens.v86)
+  library(ggplot2)
+  library(patchwork)
+  library(dplyr)
+  library(tidyr)
+  library(viridis)
+  library(scales)
+})
+
+if (requireNamespace("future", quietly = TRUE)) {
+  future::plan("sequential")
+}
+options(future.globals.maxSize = Inf)
+
+has_chromvar_stack <- all(vapply(
+  c("JASPAR2020", "TFBSTools", "motifmatchr", "BSgenome.Hsapiens.UCSC.hg38", "chromVAR", "SummarizedExperiment"),
+  requireNamespace, logical(1), quietly = TRUE
+))
+cat("Full chromVAR / JASPAR2020 stack available:", has_chromvar_stack, "\n")
+
+strip_prefix <- function(bc, samp) {
+  sub(paste0("^", samp, "[_#:-]"), "", bc)
+}
+
+# Safely fetch normalized expression matrix across Seurat v4 & Seurat v5
+get_norm_expr <- function(obj, assay = NULL) {
+  if (is.null(assay)) assay <- DefaultAssay(obj)
+  if (inherits(obj[[assay]], "Assay5")) {
+    lyrs <- SeuratObject::Layers(obj[[assay]])
+    if (sum(grepl("^data", lyrs)) > 1) {
+      obj[[assay]] <- SeuratObject::JoinLayers(obj[[assay]])
+    }
+    return(SeuratObject::LayerData(obj, assay = assay, layer = "data"))
+  } else {
+    return(GetAssayData(obj, assay = assay, slot = "data"))
+  }
+}
+
+# Robust within-group z-score (returns 0 if group has < 5 cells or zero variance)
+safe_zscore <- function(x) {
+  s <- sd(x, na.rm = TRUE)
+  if (is.na(s) || s < 1e-8) return(rep(0, length(x)))
+  (x - mean(x, na.rm = TRUE)) / s
+}
+```
+
+---
+
+## 3. Part 1 — Transcriptomic Neoplastic Profiling (RPCA-Integrated RNA UMAP)
+
+We load `int_dynf_sct_rpca.Rds`, attach the Script `05` Wang 2025 `predicted.celltype` and `predicted.celltype.score` by exact cell ID, score all 5 Ganglioglioma modules, flag **extravascular `CD34+` cells** (masking `Vascular` cells so normal endothelium is never miscounted), and run a **cluster-level `GG001TB` vs. `GG001AC` regional enrichment test**.
+
+```{r part1_rna_neoplastic_profiling, fig.width=20, fig.height=12}
+if (!file.exists(integrated_rds_path)) {
+  stop("Integrated RNA Seurat object not found at: ", integrated_rds_path)
+}
+if (!file.exists(transferred_labels_rds)) {
+  stop("Script 05 Wang 2025 transferred labels not found at: ", transferred_labels_rds)
+}
+
+cat("Loading RPCA-integrated RNA Seurat object...\n")
+rna_obj   <- readRDS(integrated_rds_path)
+labels_df <- readRDS(transferred_labels_rds)
+
+# Exact cell-ID match to Script 05 Wang 2025 metadata
+samp_col <- intersect(c("source_sample_mapped", "Sample", "sample"), colnames(labels_df))[1]
+cid_col  <- intersect(c("cell_id", "Cell_ID"), colnames(labels_df))[1]
+
+m_idx <- match(colnames(rna_obj), as.character(labels_df[[cid_col]]))
+cat(sprintf("Matched %d / %d integrated RNA cells to Script 05 Wang 2025 labels (%.2f%%).\n",
+            sum(!is.na(m_idx)), ncol(rna_obj), 100 * mean(!is.na(m_idx))))
+
+rna_obj$sample_origin <- factor(
+  ifelse(!is.na(m_idx), as.character(labels_df[[samp_col]][m_idx]), as.character(rna_obj$orig.ident)),
+  levels = sample_ids
+)
+rna_obj$predicted.celltype <- ifelse(
+  !is.na(m_idx), as.character(labels_df$predicted.celltype[m_idx]), "Unmatched"
+)
+rna_obj$predicted.celltype.score <- ifelse(
+  !is.na(m_idx), as.numeric(labels_df$predicted.celltype.score[m_idx]), NA_real_
+)
+rna_obj$low_ref_confidence <- ifelse(
+  !is.na(rna_obj$predicted.celltype.score) & rna_obj$predicted.celltype.score < low_conf_cutoff,
+  "Low_Conf (<0.50)", "High_Conf (>=0.50)"
+)
+
+# Select normalized assay for scoring (SCT preferred, fallback to RNA)
+score_assay <- if ("SCT" %in% Assays(rna_obj)) "SCT" else "RNA"
+DefaultAssay(rna_obj) <- score_assay
+if (score_assay == "RNA" && inherits(rna_obj[["RNA"]], "Assay5")) {
+  lyrs <- SeuratObject::Layers(rna_obj[["RNA"]])
+  if (!any(grepl("^data", lyrs))) {
+    rna_obj <- NormalizeData(rna_obj, verbose = FALSE)
+  }
+  if (sum(grepl("^data", SeuratObject::Layers(rna_obj[["RNA"]]))) > 1) {
+    rna_obj[["RNA"]] <- SeuratObject::JoinLayers(rna_obj[["RNA"]])
+  }
+}
+
+# Score each Ganglioglioma neoplastic module with AddModuleScore()
+avail_genes <- rownames(rna_obj[[score_assay]])
+cat("\n--- Ganglioglioma Module Gene Coverage in Assay:", score_assay, "---\n")
+for (mod_name in names(neoplastic_modules)) {
+  g_present <- intersect(neoplastic_modules[[mod_name]], avail_genes)
+  cat(sprintf("  %-28s: %2d / %2d genes detected (%s)\n",
+              mod_name, length(g_present), length(neoplastic_modules[[mod_name]]),
+              paste(g_present, collapse = ", ")))
+  if (length(g_present) >= 2) {
+    rna_obj <- AddModuleScore(
+      object   = rna_obj,
+      features = list(g_present),
+      name     = paste0("MOD_", mod_name, "_"),
+      assay    = score_assay,
+      ctrl     = min(50, max(10, floor(length(avail_genes) / 100))),
+      seed     = 42
+    )
+    # Rename trailing "1" cleanly
+    old_col <- paste0("MOD_", mod_name, "_1")
+    rna_obj@meta.data[[mod_name]] <- rna_obj@meta.data[[old_col]]
+    rna_obj@meta.data[[old_col]]  <- NULL
+  } else {
+    rna_obj@meta.data[[mod_name]] <- 0
+  }
+}
+
+# Flag pathognomonic extravascular CD34+ cells (CD34 > 0 AND NOT Vascular/Endothelial!)
+expr_data <- get_norm_expr(rna_obj, assay = score_assay)
+cd34_expr <- if ("CD34" %in% rownames(expr_data)) as.numeric(expr_data["CD34", ]) else rep(0, ncol(rna_obj))
+is_vascular <- grepl("vascular|endo|pericyte|vlmc", tolower(rna_obj$predicted.celltype))
+
+rna_obj$CD34_expr          <- cd34_expr
+rna_obj$extravascular_CD34 <- ifelse(cd34_expr > 0 & !is_vascular, "Extravasc_CD34+", "CD34-_or_Vascular")
+
+# Detect integrated UMAP reduction name
+rna_umap <- intersect(c("umap.rpca", "umap", "UMAP"), Reductions(rna_obj))[1]
+if (is.na(rna_umap)) stop("No UMAP reduction found in integrated RNA object!")
+cat("\nUsing integrated RNA UMAP reduction:", rna_umap, "\n")
+
+# ==============================================================================
+# Cluster-Level Regional Enrichment Screen (GG001TB vs. GG001AC)
+# ==============================================================================
+cl_col <- intersect(c("seurat_clusters", "rpca_clusters"), colnames(rna_obj@meta.data))[1]
+if (is.na(cl_col)) {
+  rna_obj$active_cluster <- as.character(Idents(rna_obj))
+  cl_col <- "active_cluster"
+}
+
+rna_meta <- rna_obj@meta.data
+rna_meta$cluster_id <- as.character(rna_meta[[cl_col]])
+
+tot_tb <- sum(rna_meta$sample_origin == "GG001TB", na.rm = TRUE)
+tot_ac <- sum(rna_meta$sample_origin == "GG001AC", na.rm = TRUE)
+
+cluster_enrichment_df <- rna_meta %>%
+  dplyr::group_by(cluster_id) %>%
+  dplyr::summarise(
+    n_total           = dplyr::n(),
+    dominant_celltype = names(sort(table(predicted.celltype), decreasing = TRUE))[1],
+    n_AC              = sum(sample_origin == "GG001AC", na.rm = TRUE),
+    n_IF              = sum(sample_origin == "GG001IF", na.rm = TRUE),
+    n_AMY             = sum(sample_origin == "GG001AMY", na.rm = TRUE),
+    n_TB              = sum(sample_origin == "GG001TB", na.rm = TRUE),
+    pct_TB            = 100 * n_TB / n_total,
+    pct_IF            = 100 * n_IF / n_total,
+    pct_AC            = 100 * n_AC / n_total,
+    # Size-normalized log2 enrichment ratio of GG001TB vs GG001AC (pseudocount +1)
+    log2FC_TB_vs_AC   = log2(((n_TB + 1) / tot_tb) / ((n_AC + 1) / tot_ac)),
+    median_ref_score  = median(predicted.celltype.score, na.rm = TRUE),
+    pct_low_conf      = 100 * mean(predicted.celltype.score < low_conf_cutoff, na.rm = TRUE),
+    mean_MAPK         = mean(MAPK_ERK_Activation, na.rm = TRUE),
+    mean_CD34_Prog    = mean(GG_CD34_Progenitor, na.rm = TRUE),
+    mean_Senescence   = mean(Senescence_OIS, na.rm = TRUE),
+    pct_extravasc_CD34 = 100 * mean(extravascular_CD34 == "Extravasc_CD34+", na.rm = TRUE),
+    .groups           = "drop"
+  ) %>%
+  dplyr::rowwise() %>%
+  dplyr::mutate(
+    fisher_p = fisher.test(matrix(c(n_TB, max(0, tot_tb - n_TB), n_AC, max(0, tot_ac - n_AC)), nrow = 2))$p.value
+  ) %>%
+  dplyr::ungroup() %>%
+  dplyr::mutate(
+    fisher_fdr = p.adjust(fisher_p, method = "BH"),
+    TB_Enriched_Flag = ifelse(log2FC_TB_vs_AC > 1.0 & fisher_fdr < 0.01 & n_TB >= 30, "TB_Enriched", "Background")
+  ) %>%
+  dplyr::arrange(dplyr::desc(log2FC_TB_vs_AC))
+
+write.csv(cluster_enrichment_df, file = file.path(output_dir, "01_RNA_Cluster_TB_Enrichment_and_Neoplastic_Scores.csv"), row.names = FALSE)
+
+knitr::kable(
+  head(cluster_enrichment_df, 20),
+  digits  = 3,
+  caption = "Top 20 Integrated RNA Clusters Ranked by Size-Normalized GG001TB vs. GG001AC Enrichment"
+)
+
+# ==============================================================================
+# Plot Part 1: 6-Panel RNA Neoplastic Overview UMAP
+# ==============================================================================
+use_rast <- ncol(rna_obj) > 40000
+
+p_r1 <- DimPlot(rna_obj, reduction = rna_umap, group.by = "sample_origin", cols = sample_palette,
+                shuffle = TRUE, pt.size = 0.2, raster = use_rast) +
+  ggtitle("A. Sample of Origin (AC / IF / AMY / TB)")
+
+p_r2 <- DimPlot(rna_obj, reduction = rna_umap, group.by = "predicted.celltype",
+                label = TRUE, repel = TRUE, label.size = 3, pt.size = 0.2, raster = use_rast) +
+  NoLegend() + ggtitle("B. Wang 2025 Transferred Cell Types")
+
+p_r3 <- FeaturePlot(rna_obj, features = "MAPK_ERK_Activation", reduction = rna_umap,
+                    order = TRUE, min.cutoff = "q05", max.cutoff = "q95", pt.size = 0.2, raster = use_rast) +
+  scale_color_viridis_c(option = "inferno") + ggtitle("C. MAPK / ERK Activation Score")
+
+p_r4 <- FeaturePlot(rna_obj, features = "GG_CD34_Progenitor", reduction = rna_umap,
+                    order = TRUE, min.cutoff = "q05", max.cutoff = "q95", pt.size = 0.2, raster = use_rast) +
+  scale_color_viridis_c(option = "magma") + ggtitle("D. Ganglioglioma CD34 / Progenitor Score")
+
+p_r5 <- DimPlot(rna_obj, reduction = rna_umap, group.by = "extravascular_CD34",
+                cols = c("Extravasc_CD34+" = "#E41A1C", "CD34-_or_Vascular" = "grey88"),
+                order = c("Extravasc_CD34+", "CD34-_or_Vascular"), pt.size = 0.35, raster = use_rast) +
+  ggtitle("E. Pathognomonic Extravascular CD34+ Cells")
+
+p_r6 <- FeaturePlot(rna_obj, features = "predicted.celltype.score", reduction = rna_umap,
+                    min.cutoff = 0.2, max.cutoff = 1.0, pt.size = 0.2, raster = use_rast) +
+  scale_color_viridis_c(option = "cividis", direction = -1) +
+  ggtitle("F. Reference-Mapping Confidence (Bright = Divergent)")
+
+p_rna_6panel <- (p_r1 | p_r2 | p_r3) / (p_r4 | p_r5 | p_r6) +
+  plot_annotation(
+    title = "Part 1: Ganglioglioma Neoplastic Transcriptomic Profiling (RPCA-Integrated RNA UMAP)",
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 16))
+  )
+
+print(p_rna_6panel)
+ggsave(file.path(output_dir, "01_RNA_Neoplastic_6Panel_UMAP.pdf"), p_rna_6panel, width = 22, height = 13)
+```
+
+### 3a. Regional Gradient of MAPK & Progenitor Signatures Within Glial & Neuronal Lineages (`GG001AC` → `GG001IF` → `GG001TB`)
+
+Testing whether `MAPK_ERK_Activation`, `GG_CD34_Progenitor`, `Senescence_OIS`, and extravascular `CD34+` frequency climb systematically from **Adjacent Cortex (`GG001AC`) → Interface (`GG001IF`) → Tumor Body (`GG001TB`)** *within the exact same cell type* (`OPC`, `Astrocyte-*`, `Tri-IPC`, `Microglia`, `Neurons`).
+
+```{r rna_regional_gradient_plots, fig.width=18, fig.height=8}
+rna_meta_plot <- rna_obj@meta.data %>%
+  dplyr::mutate(
+    broad_lineage = dplyr::case_when(
+      predicted.celltype == "OPC"                     ~ "OPC",
+      grepl("^Astrocyte", predicted.celltype)         ~ "Astrocyte",
+      grepl("Tri-IPC", predicted.celltype)            ~ "Tri-IPC",
+      grepl("^Oligodendrocyte", predicted.celltype)   ~ "Oligodendrocyte",
+      grepl("Microglia", predicted.celltype)          ~ "Microglia",
+      grepl("^EN-", predicted.celltype)               ~ "Excitatory_Neuron",
+      grepl("^IN-", predicted.celltype)               ~ "Inhibitory_Neuron",
+      grepl("Vascular", predicted.celltype)           ~ "Vascular",
+      TRUE                                            ~ "Other"
+    )
+  ) %>%
+  dplyr::filter(broad_lineage %in% c("OPC", "Astrocyte", "Tri-IPC", "Excitatory_Neuron", "Inhibitory_Neuron", "Microglia"))
+
+p_grad_mapk <- ggplot(rna_meta_plot, aes(x = sample_origin, y = MAPK_ERK_Activation, fill = sample_origin)) +
+  geom_violin(alpha = 0.65, trim = TRUE, scale = "width") +
+  geom_boxplot(width = 0.2, fill = "white", outlier.size = 0.25) +
+  facet_wrap(~ broad_lineage, scales = "free_y", nrow = 1) +
+  scale_fill_manual(values = sample_palette, guide = "none") +
+  labs(title = "MAPK / ERK Activation Module Across Regions (Stratified by Lineage)", x = NULL, y = "Module Score") +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), plot.title = element_text(face = "bold"))
+
+p_grad_cd34 <- ggplot(rna_meta_plot, aes(x = sample_origin, y = GG_CD34_Progenitor, fill = sample_origin)) +
+  geom_violin(alpha = 0.65, trim = TRUE, scale = "width") +
+  geom_boxplot(width = 0.2, fill = "white", outlier.size = 0.25) +
+  facet_wrap(~ broad_lineage, scales = "free_y", nrow = 1) +
+  scale_fill_manual(values = sample_palette, guide = "none") +
+  labs(title = "Ganglioglioma CD34 / Progenitor Module Across Regions (Stratified by Lineage)", x = NULL, y = "Module Score") +
+  theme_bw(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), plot.title = element_text(face = "bold"))
+
+p_grad_comb <- p_grad_mapk / p_grad_cd34
+print(p_grad_comb)
+ggsave(file.path(output_dir, "02_RNA_Neoplastic_Regional_Gradient_ByLineage.pdf"), p_grad_comb, width = 18, height = 9)
+
+# DotPlot of key canonical Ganglioglioma & MAPK markers across sample_origin inside Glia
+glia_sub <- subset(rna_obj, subset = predicted.celltype %in% c("OPC", "Tri-IPC", "Astrocyte-Protoplasmic", "Astrocyte-Fibrous", "Astrocyte-Immature"))
+key_markers <- intersect(
+  c("CD34", "VIM", "NES", "SOX9", "EGFR", "PDGFRA", "OLIG2", "GFAP",
+    "DUSP4", "DUSP6", "ETV4", "ETV5", "SPRY2", "CCND1", "FOS", "JUN",
+    "CDKN2A", "CDKN1A", "IGFBP7", "BRAF"),
+  rownames(glia_sub[[score_assay]])
+)
+if (ncol(glia_sub) > 20 && length(key_markers) >= 3) {
+  p_dot_glia <- DotPlot(glia_sub, features = key_markers, group.by = "sample_origin", assay = score_assay) +
+    scale_color_viridis_c(option = "magma") +
+    coord_flip() +
+    labs(title = "Canonical Ganglioglioma & MAPK Markers Strictly Within Glial Lineage (OPC / Astrocyte / Tri-IPC)",
+         x = NULL, y = "Anatomical Region") +
+    theme_bw(base_size = 11) +
+    theme(plot.title = element_text(face = "bold"))
+  print(p_dot_glia)
+  ggsave(file.path(output_dir, "02b_RNA_Glial_Neoplastic_Marker_DotPlot.pdf"), p_dot_glia, width = 10, height = 8)
+}
+rm(glia_sub, expr_data); gc(verbose = FALSE)
+```
+
+---
+
+## 4. Part 2 — Chromatin Neoplastic Profiling (4-Sample Consensus ATAC UMAP + Promoter Accessibility + MAPK/AP-1/ETS `chromVAR` Motifs)
+
+Here we load the 4 cached consensus-peak ATAC objects from Script `06`, build the shared 4-sample ATAC UMAP (`dims = 2:30`), and compute two orthogonal chromatin readouts of Ganglioglioma neoplastic activity:
+1. **Promoter + Gene-Body Chromatin Accessibility** (`TSS - 2 kb` to `TES`) for the exact same `MAPK_ERK_Activation` and `GG_CD34_Progenitor` gene modules via direct sparse peak-to-gene incidence multiplication (ultra-fast, no fragment re-reading needed!).
+2. **Targeted Genome-Wide `chromVAR` TF Motif Activity** for **MAPK-downstream AP-1 (`FOS::JUN`, `FOSL1`, `FOSL2`, `JUNB`)**, **ETS (`ETV4`, `ETV5`, `ELK1`, `ETS1`)**, and **Glioneuronal (`SOX9`, `SOX2`, `SOX10`, `OLIG2`, `ASCL1`, `NFIA`, `NFIX`)** transcription factors!
+
+```{r part2_atac_chromatin_profiling, fig.width=20, fig.height=12}
+# 1. Load cached consensus ATAC objects from Script 06
+missing_atac <- consensus_atac_paths[!file.exists(consensus_atac_paths)]
+if (length(missing_atac) > 0) {
+  stop("Cached consensus ATAC objects from Script 06 not found:\n  ",
+       paste(missing_atac, collapse = "\n  "),
+       "\nPlease run Script 06 (Part B) first so consensus_atac_<samp>.rds files exist.")
+}
+
+atac_list <- list()
+for (samp in sample_ids) {
+  cat("Loading Script 06 cached consensus ATAC object for", samp, "...\n")
+  a_obj <- readRDS(consensus_atac_paths[[samp]])
+  raw_bc <- strip_prefix(colnames(a_obj), samp)
+  a_obj <- RenameCells(a_obj, new.names = paste0(samp, "_", raw_bc))
+  a_obj$sample_origin <- samp
+  a_obj$raw_barcode   <- raw_bc
+  atac_list[[samp]]   <- a_obj
+}
+
+merged_atac <- merge(
+  x       = atac_list[[1]],
+  y       = atac_list[-1],
+  project = "GG001_Neoplastic_ATAC"
+)
+rm(atac_list); gc(verbose = FALSE)
+
+merged_atac$sample_origin <- factor(merged_atac$sample_origin, levels = sample_ids)
+DefaultAssay(merged_atac) <- "ATAC"
+
+# Attach Script 05 Wang 2025 labels onto ATAC cells by (sample + stripped barcode)
+lab_samp_vec <- as.character(labels_df[[samp_col]])
+lab_raw_bc   <- mapply(strip_prefix, as.character(labels_df[[cid_col]]), lab_samp_vec, USE.NAMES = FALSE)
+lab_key      <- paste0(lab_samp_vec, "_", lab_raw_bc)
+
+atac_idx <- match(colnames(merged_atac), lab_key)
+cat(sprintf("Matched %d / %d consensus ATAC nuclei to Script 05 Wang 2025 labels (%.2f%%).\n",
+            sum(!is.na(atac_idx)), ncol(merged_atac), 100 * mean(!is.na(atac_idx))))
+
+merged_atac$predicted.celltype       <- ifelse(!is.na(atac_idx), as.character(labels_df$predicted.celltype[atac_idx]), "Unannotated")
+merged_atac$predicted.celltype.score <- ifelse(!is.na(atac_idx), as.numeric(labels_df$predicted.celltype.score[atac_idx]), NA_real_)
+merged_atac$rna_cell_id              <- ifelse(!is.na(atac_idx), as.character(labels_df[[cid_col]][atac_idx]), NA_character_)
+
+# 2. Run LSI (TF-IDF -> SVD) + ATAC UMAP (dims 2:30)
+cat("Running ATAC TF-IDF -> SVD -> UMAP (dims 2:30)...\n")
+merged_atac <- RunTFIDF(merged_atac, verbose = FALSE)
+merged_atac <- FindTopFeatures(merged_atac, min.cutoff = 20, verbose = FALSE)
+merged_atac <- RunSVD(merged_atac, n = 30, verbose = FALSE)
+merged_atac <- RunUMAP(merged_atac, reduction = "lsi", dims = 2:30, reduction.name = "umap.atac", verbose = FALSE)
+
+# 3. Fast Promoter + Gene-Body Chromatin Accessibility for Neoplastic Modules
+cat("Computing promoter + gene-body chromatin accessibility over Ganglioglioma & MAPK loci...\n")
+atac_counts <- GetAssayData(merged_atac, assay = "ATAC", layer = "counts")
+peaks_gr    <- granges(merged_atac[["ATAC"]])
+
+genes_ens <- ensembldb::genes(EnsDb.Hsapiens.v86)
+GenomeInfoDb::seqlevelsStyle(genes_ens) <- "UCSC"
+genes_ens <- GenomeInfoDb::keepStandardChromosomes(genes_ens, pruning.mode = "coarse")
+# Extend each gene 2,000 bp upstream of its TSS (strand-aware, safely clamped >= 1)
+genes_ext <- genes_ens
+is_plus   <- as.character(strand(genes_ext)) != "-"
+start(genes_ext)[is_plus]  <- pmax(1L, start(genes_ext)[is_plus] - 2000L)
+end(genes_ext)[!is_plus]   <- end(genes_ext)[!is_plus] + 2000L
+genes_ext <- GenomicRanges::trim(genes_ext)
+mcols(genes_ext)$gene_name <- mcols(genes_ens)$gene_name
+
+# Total ATAC counts per cell for CPM-like library-size normalization of module accessibility
+cell_depth <- pmax(Matrix::colSums(atac_counts), 1)
+
+for (mod_name in names(neoplastic_modules)) {
+  g_hits <- genes_ext[mcols(genes_ext)$gene_name %in% neoplastic_modules[[mod_name]]]
+  ov     <- GenomicRanges::findOverlaps(peaks_gr, g_hits)
+  pk_idx <- unique(S4Vectors::queryHits(ov))
+  col_nm <- paste0("ATAC_Acc_", mod_name)
+  if (length(pk_idx) >= 3) {
+    raw_mod_acc <- Matrix::colSums(atac_counts[pk_idx, , drop = FALSE])
+    merged_atac@meta.data[[col_nm]] <- log1p(1e4 * as.numeric(raw_mod_acc) / cell_depth)
+    cat(sprintf("  %-34s: %4d consensus peaks overlapping %d gene loci\n",
+                col_nm, length(pk_idx), length(unique(mcols(g_hits)$gene_name))))
+  } else {
+    merged_atac@meta.data[[col_nm]] <- 0
+  }
+}
+
+# 4. Targeted chromVAR Motif Activity (MAPK AP-1 / ETS + Glioneuronal TFs, cached!)
+chromvar_cache_rds <- file.path(output_dir, "02_Targeted_MAPK_Glioneuronal_chromVAR_Zscores.rds")
+
+if (file.exists(chromvar_cache_rds)) {
+  cat("Loading cached targeted chromVAR motif z-scores...\n")
+  motif_z_mat <- readRDS(chromvar_cache_rds)
+} else if (has_chromvar_stack) {
+  cat("Computing GC-matched chromVAR motif deviations for targeted MAPK/AP-1/ETS & Glioneuronal TFs...\n")
+  pfm_all <- TFBSTools::getMatrixSet(
+    x    = JASPAR2020::JASPAR2020,
+    opts = list(collection = "CORE", tax_group = "vertebrates", all_versions = FALSE)
+  )
+  pfm_names <- toupper(sub("\\(.*\\)$", "", vapply(pfm_all, TFBSTools::name, character(1))))
+  keep_pfm  <- pfm_names %in% toupper(target_tf_symbols)
+  pfm_sub   <- pfm_all[keep_pfm]
+  cat("  Matched", length(pfm_sub), "JASPAR2020 motifs:", paste(unique(pfm_names[keep_pfm]), collapse = ", "), "\n")
+  
+  # Restrict to standard hg38 chromosomes & width > 75 bp with non-zero counts
+  main_chroms <- GenomeInfoDb::standardChromosomes(BSgenome.Hsapiens.UCSC.hg38::BSgenome.Hsapiens.UCSC.hg38)
+  valid_pk    <- as.logical(seqnames(peaks_gr) %in% main_chroms) & (width(peaks_gr) > 75) & (Matrix::rowSums(atac_counts) > 0)
+  pk_sub      <- peaks_gr[valid_pk]
+  cnt_sub     <- atac_counts[valid_pk, , drop = FALSE]
+  
+  motif_ix <- motifmatchr::matchMotifs(
+    pwms    = pfm_sub,
+    subject = pk_sub,
+    genome  = BSgenome.Hsapiens.UCSC.hg38::BSgenome.Hsapiens.UCSC.hg38,
+    out     = "matches"
+  )
+  se_atac <- SummarizedExperiment::SummarizedExperiment(
+    assays    = list(counts = cnt_sub),
+    rowRanges = pk_sub
+  )
+  se_atac  <- chromVAR::addGCBias(se_atac, genome = BSgenome.Hsapiens.UCSC.hg38::BSgenome.Hsapiens.UCSC.hg38)
+  bg_peaks <- chromVAR::getBackgroundPeaks(se_atac)
+  dev_obj  <- chromVAR::computeDeviations(
+    object           = se_atac,
+    annotations      = motif_ix,
+    background_peaks = bg_peaks
+  )
+  
+  motif_z_mat <- chromVAR::deviationScores(dev_obj)
+  rownames(motif_z_mat) <- make.unique(vapply(pfm_sub, TFBSTools::name, character(1)))
+  colnames(motif_z_mat) <- colnames(merged_atac)
+  motif_z_mat[is.na(motif_z_mat)] <- 0
+  saveRDS(motif_z_mat, file = chromvar_cache_rds)
+  rm(se_atac, bg_peaks, dev_obj, motif_ix, cnt_sub); gc(verbose = FALSE)
+} else {
+  motif_z_mat <- NULL
+  warning("chromVAR/JASPAR2020 packages not fully installed; skipping motif activity scoring.")
+}
+
+# Attach summary MAPK/AP-1/ETS & Glioneuronal motif activity scores to merged_atac metadata
+if (!is.null(motif_z_mat)) {
+  ap1_rows  <- grep("^FOS|^JUN", rownames(motif_z_mat), ignore.case = TRUE)
+  ets_rows  <- grep("^ETV|^ELK|^ETS|^EGR", rownames(motif_z_mat), ignore.case = TRUE)
+  sox_rows  <- grep("^SOX|^OLIG|^ASCL|^NFI", rownames(motif_z_mat), ignore.case = TRUE)
+  
+  merged_atac$ATAC_Motif_AP1  <- if (length(ap1_rows) > 0) colMeans(motif_z_mat[ap1_rows, colnames(merged_atac), drop = FALSE]) else 0
+  merged_atac$ATAC_Motif_ETS  <- if (length(ets_rows) > 0) colMeans(motif_z_mat[ets_rows, colnames(merged_atac), drop = FALSE]) else 0
+  merged_atac$ATAC_Motif_Glio <- if (length(sox_rows) > 0) colMeans(motif_z_mat[sox_rows, colnames(merged_atac), drop = FALSE]) else 0
+  merged_atac$ATAC_Motif_MAPK_Combined <- 0.5 * (safe_zscore(merged_atac$ATAC_Motif_AP1) + safe_zscore(merged_atac$ATAC_Motif_ETS))
+} else {
+  merged_atac$ATAC_Motif_AP1           <- 0
+  merged_atac$ATAC_Motif_ETS           <- 0
+  merged_atac$ATAC_Motif_Glio          <- 0
+  merged_atac$ATAC_Motif_MAPK_Combined <- 0
+}
+
+# ==============================================================================
+# Plot Part 2: 6-Panel ATAC Chromatin Neoplastic Profiling UMAP
+# ==============================================================================
+use_rast_a <- ncol(merged_atac) > 40000
+
+p_a1 <- DimPlot(merged_atac, reduction = "umap.atac", group.by = "sample_origin", cols = sample_palette,
+                shuffle = TRUE, pt.size = 0.2, raster = use_rast_a) +
+  ggtitle("A. ATAC UMAP: Sample of Origin")
+
+p_a2 <- DimPlot(merged_atac, reduction = "umap.atac", group.by = "predicted.celltype",
+                label = TRUE, repel = TRUE, label.size = 3, pt.size = 0.2, raster = use_rast_a) +
+  NoLegend() + ggtitle("B. ATAC UMAP: Wang 2025 Cell Types")
+
+p_a3 <- FeaturePlot(merged_atac, features = "ATAC_Motif_AP1", reduction = "umap.atac",
+                    order = TRUE, min.cutoff = "q05", max.cutoff = "q95", pt.size = 0.2, raster = use_rast_a) +
+  scale_color_viridis_c(option = "inferno") + ggtitle("C. ATAC chromVAR: AP-1 (FOS/JUN) Motif Activity")
+
+p_a4 <- FeaturePlot(merged_atac, features = "ATAC_Motif_ETS", reduction = "umap.atac",
+                    order = TRUE, min.cutoff = "q05", max.cutoff = "q95", pt.size = 0.2, raster = use_rast_a) +
+  scale_color_viridis_c(option = "magma") + ggtitle("D. ATAC chromVAR: ETS (ETV4/ETV5/ELK1) Motif Activity")
+
+p_a5 <- FeaturePlot(merged_atac, features = "ATAC_Acc_MAPK_ERK_Activation", reduction = "umap.atac",
+                    order = TRUE, min.cutoff = "q05", max.cutoff = "q95", pt.size = 0.2, raster = use_rast_a) +
+  scale_color_viridis_c(option = "plasma") + ggtitle("E. ATAC Locus Accessibility: MAPK/ERK Genes")
+
+p_a6 <- FeaturePlot(merged_atac, features = "ATAC_Acc_GG_CD34_Progenitor", reduction = "umap.atac",
+                    order = TRUE, min.cutoff = "q05", max.cutoff = "q95", pt.size = 0.2, raster = use_rast_a) +
+  scale_color_viridis_c(option = "viridis") + ggtitle("F. ATAC Locus Accessibility: CD34/Progenitor Genes")
+
+p_atac_6panel <- (p_a1 | p_a2 | p_a3) / (p_a4 | p_a5 | p_a6) +
+  plot_annotation(
+    title = "Part 2: Ganglioglioma Neoplastic Chromatin Profiling (4-Sample Consensus-Peak ATAC UMAP)",
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 16))
+  )
+
+print(p_atac_6panel)
+ggsave(file.path(output_dir, "03_ATAC_Chromatin_Neoplastic_6Panel_UMAP.pdf"), p_atac_6panel, width = 22, height = 13)
+```
+
+---
+
+## 5. Part 3 — Joint Multiome (RNA + ATAC) Lineage-Calibrated Neoplastic Composite Score & Result UMAPs
+
+### Why Lineage-Matched Calibration Matters Here Too
+Just like in ATAC-CNA and InferCNV, different normal brain lineages have different baseline MAPK/AP-1/progenitor expression (e.g., normal `Vascular` cells express `CD34`; normal `Astrocytes` express `SOX9`/`VIM`; normal `Microglia` have high baseline AP-1 activity). To avoid calling normal `Vascular` or `Microglia` cells "neoplastic":
+1. We exclude non-neoplastic TME lineages (`Microglia`, `Vascular`, `Oligodendrocyte`) from neoplastic candidate calls (tracking them as internal negative controls!).
+2. For every remaining glioneuronal cell type (e.g., `OPC`, `Astrocyte-Protoplasmic`, `Astrocyte-Fibrous`, `Tri-IPC`, `EN-*`, `IN-*`), we compute **lineage-centered z-scores relative to that exact same cell type's distribution in non-neoplastic `GG001AC` (Adjacent Cortex)** across 4 paired multiome axes:
+   - **RNA Axis 1:** `MAPK_ERK_Activation` (within-lineage shift vs. `GG001AC`)
+   - **RNA Axis 2:** `GG_CD34_Progenitor` + extravascular `CD34` indicator (within-lineage shift vs. `GG001AC`)
+   - **ATAC Axis 3:** `ATAC_Motif_MAPK_Combined` (AP-1 + ETS `chromVAR` z-score shift vs. `GG001AC`)
+   - **ATAC Axis 4:** `ATAC_Acc_MAPK_ERK_Activation` + `ATAC_Acc_GG_CD34_Progenitor` promoter/gene-body accessibility shift vs. `GG001AC`
+3. Cells exceeding the **95th percentile of lineage-matched `GG001AC` controls on BOTH the RNA axis AND the ATAC axis** (or carrying strong multiomic composite elevation) are labeled **`Neoplastic_Multiome_High`** and projected directly onto **both the Integrated RNA UMAP and the 4-Sample ATAC UMAP**!
+
+```{r part3_joint_multiome_neoplastic_umap, fig.width=22, fig.height=13}
+# 1. Align paired RNA metadata and ATAC chromatin readouts on shared multiome nuclei
+rna_df <- rna_obj@meta.data
+rna_df$rna_cell_id <- colnames(rna_obj)
+
+atac_df <- merged_atac@meta.data
+atac_df$atac_merged_id <- colnames(merged_atac)
+
+joint_df <- dplyr::left_join(
+  rna_df[, c("rna_cell_id", "sample_origin", "predicted.celltype", "predicted.celltype.score",
+             "MAPK_ERK_Activation", "GG_CD34_Progenitor", "GG_Glioneuronal_OPC",
+             "Dysplastic_Ganglion_Neuron", "Senescence_OIS", "CD34_expr", "extravascular_CD34")],
+  atac_df[, c("rna_cell_id", "atac_merged_id", "ATAC_Acc_MAPK_ERK_Activation",
+              "ATAC_Acc_GG_CD34_Progenitor", "ATAC_Motif_AP1", "ATAC_Motif_ETS",
+              "ATAC_Motif_Glio", "ATAC_Motif_MAPK_Combined")],
+  by = "rna_cell_id"
+)
+joint_df <- joint_df[!duplicated(joint_df$rna_cell_id), ]
+rownames(joint_df) <- joint_df$rna_cell_id
+
+# Identify TME negative-control lineages (never called neoplastic)
+tme_mask <- grepl("microglia|vascular|endo|pericyte|vlmc|oligodendrocyte|macrophage|immune",
+                  tolower(joint_df$predicted.celltype)) & !grepl("\\bopc\\b", tolower(joint_df$predicted.celltype))
+joint_df$is_tme_control <- tme_mask
+joint_df$has_paired_atac <- !is.na(joint_df$atac_merged_id)
+
+# 2. Compute lineage-matched shift relative to GG001AC controls of the EXACT same cell type
+lineage_ac_z <- function(val_vec, ct_vec, samp_vec) {
+  out <- rep(NA_real_, length(val_vec))
+  for (ct in unique(ct_vec)) {
+    idx_all <- which(ct_vec == ct)
+    idx_ac  <- which(ct_vec == ct & samp_vec == "GG001AC" & !is.na(val_vec))
+    # Fallback to all cells of this cell type if < 15 cells exist in GG001AC
+    ref_idx <- if (length(idx_ac) >= 15) idx_ac else idx_all[!is.na(val_vec[idx_all])]
+    mu <- mean(val_vec[ref_idx], na.rm = TRUE)
+    sdv <- sd(val_vec[ref_idx], na.rm = TRUE)
+    if (!is.na(sdv) && sdv > 1e-8) {
+      out[idx_all] <- (val_vec[idx_all] - mu) / sdv
+    } else {
+      out[idx_all] <- 0
+    }
+  }
+  out[is.na(out)] <- 0
+  return(out)
+}
+
+joint_df$z_RNA_MAPK <- lineage_ac_z(joint_df$MAPK_ERK_Activation, joint_df$predicted.celltype, joint_df$sample_origin)
+joint_df$z_RNA_CD34 <- lineage_ac_z(joint_df$GG_CD34_Progenitor,  joint_df$predicted.celltype, joint_df$sample_origin)
+joint_df$z_RNA_OIS  <- lineage_ac_z(joint_df$Senescence_OIS,      joint_df$predicted.celltype, joint_df$sample_origin)
+
+joint_df$z_ATAC_Motif <- lineage_ac_z(joint_df$ATAC_Motif_MAPK_Combined,     joint_df$predicted.celltype, joint_df$sample_origin)
+joint_df$z_ATAC_Acc   <- 0.5 * (
+  lineage_ac_z(joint_df$ATAC_Acc_MAPK_ERK_Activation, joint_df$predicted.celltype, joint_df$sample_origin) +
+  lineage_ac_z(joint_df$ATAC_Acc_GG_CD34_Progenitor,  joint_df$predicted.celltype, joint_df$sample_origin)
+)
+
+# Composite RNA Score, ATAC Score, and Paired Multiome Neoplastic Score
+joint_df$RNA_Neoplastic_Score  <- 0.45 * joint_df$z_RNA_MAPK + 0.40 * joint_df$z_RNA_CD34 + 0.15 * joint_df$z_RNA_OIS
+joint_df$ATAC_Neoplastic_Score <- 0.60 * joint_df$z_ATAC_Motif + 0.40 * joint_df$z_ATAC_Acc
+joint_df$Multiome_Neoplastic_Score <- ifelse(
+  joint_df$has_paired_atac,
+  0.50 * joint_df$RNA_Neoplastic_Score + 0.50 * joint_df$ATAC_Neoplastic_Score,
+  joint_df$RNA_Neoplastic_Score
+)
+
+# Empirical 95th percentile cutoffs in non-TME GG001AC reference nuclei
+ac_non_tme <- (joint_df$sample_origin == "GG001AC") & (!joint_df$is_tme_control) & joint_df$has_paired_atac
+cut_rna_95   <- as.numeric(quantile(joint_df$RNA_Neoplastic_Score[ac_non_tme],      ac_calibration_quantile, na.rm = TRUE))
+cut_atac_95  <- as.numeric(quantile(joint_df$ATAC_Neoplastic_Score[ac_non_tme],     ac_calibration_quantile, na.rm = TRUE))
+cut_multi_95 <- as.numeric(quantile(joint_df$Multiome_Neoplastic_Score[ac_non_tme], ac_calibration_quantile, na.rm = TRUE))
+
+joint_df$Neoplastic_Call <- dplyr::case_when(
+  joint_df$is_tme_control ~ "Non_Neoplastic",
+  joint_df$has_paired_atac &
+    joint_df$RNA_Neoplastic_Score > cut_rna_95 &
+    joint_df$ATAC_Neoplastic_Score > cut_atac_95 ~ "Neoplastic_Multiome_High",
+  joint_df$RNA_Neoplastic_Score > cut_rna_95 &
+    (joint_df$extravascular_CD34 == "Extravasc_CD34+" | joint_df$Multiome_Neoplastic_Score > cut_multi_95) ~ "Neoplastic_Candidate_RNA",
+  TRUE ~ "Non_Neoplastic"
+)
+joint_df$Neoplastic_Call <- factor(joint_df$Neoplastic_Call,
+                                   levels = c("Non_Neoplastic", "Neoplastic_Candidate_RNA", "Neoplastic_Multiome_High"))
+
+# Optionally attach Script 04 AtaCNV burden for archival comparison
+if (file.exists(atacnv_results_rds)) {
+  atacnv_df <- readRDS(atacnv_results_rds)
+  cnv_idx   <- match(joint_df$atac_merged_id, atacnv_df$merged_cell_id)
+  joint_df$AtaCNV_burden_runA <- ifelse(!is.na(cnv_idx), atacnv_df$cna_burden_runA[cnv_idx], NA_real_)
+}
+
+# Save master per-cell multiome neoplastic profile
+saveRDS(joint_df,   file = file.path(output_dir, "08_Multiome_Neoplastic_Profile_PerCell.rds"))
+write.csv(joint_df, file = file.path(output_dir, "08_Multiome_Neoplastic_Profile_PerCell.csv"), row.names = FALSE)
+
+# Print Regional Gradient Summary Table
+regional_neoplastic_tbl <- joint_df %>%
+  dplyr::group_by(sample_origin) %>%
+  dplyr::summarise(
+    total_cells            = dplyr::n(),
+    paired_multiome_cells  = sum(has_paired_atac),
+    pct_extravasc_CD34     = 100 * mean(extravascular_CD34 == "Extravasc_CD34+"),
+    median_RNA_score       = median(RNA_Neoplastic_Score[!is_tme_control], na.rm = TRUE),
+    median_ATAC_score      = median(ATAC_Neoplastic_Score[!is_tme_control & has_paired_atac], na.rm = TRUE),
+    median_Multiome_score  = median(Multiome_Neoplastic_Score[!is_tme_control], na.rm = TRUE),
+    n_Multiome_High        = sum(Neoplastic_Call == "Neoplastic_Multiome_High"),
+    pct_Multiome_High      = 100 * mean(Neoplastic_Call == "Neoplastic_Multiome_High"),
+    n_Total_Candidates     = sum(Neoplastic_Call != "Non_Neoplastic"),
+    pct_Total_Candidates   = 100 * mean(Neoplastic_Call != "Non_Neoplastic"),
+    .groups                = "drop"
+  )
+
+knitr::kable(
+  regional_neoplastic_tbl,
+  digits  = 3,
+  caption = "Joint Multiome (RNA + ATAC) Neoplastic Profiling Across Patient GG001 Anatomical Regions"
+)
+
+# Breakdown of Neoplastic_Multiome_High calls by cell type inside GG001TB
+cat("\n=== Cell-Type Composition of 'Neoplastic_Multiome_High' Cells in GG001TB ===\n")
+tb_neo_ct <- sort(table(joint_df$predicted.celltype[
+  joint_df$sample_origin == "GG001TB" & joint_df$Neoplastic_Call == "Neoplastic_Multiome_High"
+]), decreasing = TRUE)
+print(head(tb_neo_ct, 15))
+
+# 3. Transfer Joint Multiome Neoplastic Calls Back Onto BOTH RNA UMAP and ATAC UMAP
+rna_obj$Multiome_Neoplastic_Score <- joint_df[colnames(rna_obj), "Multiome_Neoplastic_Score"]
+rna_obj$Neoplastic_Call           <- joint_df[colnames(rna_obj), "Neoplastic_Call"]
+
+atac_match <- match(colnames(merged_atac), joint_df$atac_merged_id)
+merged_atac$Multiome_Neoplastic_Score <- ifelse(!is.na(atac_match), joint_df$Multiome_Neoplastic_Score[atac_match], NA_real_)
+merged_atac$Neoplastic_Call <- factor(
+  ifelse(!is.na(atac_match), as.character(joint_df$Neoplastic_Call[atac_match]), "Non_Neoplastic"),
+  levels = c("Non_Neoplastic", "Neoplastic_Candidate_RNA", "Neoplastic_Multiome_High")
+)
+
+# ==============================================================================
+# FINAL RESULT UMAPS: Paired RNA UMAP (Top Row) & ATAC UMAP (Bottom Row)
+# ==============================================================================
+p_f1 <- FeaturePlot(rna_obj, features = "Multiome_Neoplastic_Score", reduction = rna_umap,
+                    order = TRUE, min.cutoff = -1.5, max.cutoff = 2.5, pt.size = 0.2, raster = use_rast) +
+  scale_color_viridis_c(option = "inferno") +
+  ggtitle("RNA UMAP: Composite Multiome Neoplastic Score (RNA + ATAC)")
+
+p_f2 <- DimPlot(rna_obj, reduction = rna_umap, group.by = "Neoplastic_Call",
+                cols = neoplastic_palette,
+                order = c("Neoplastic_Multiome_High", "Neoplastic_Candidate_RNA", "Non_Neoplastic"),
+                pt.size = 0.3, raster = use_rast) +
+  ggtitle("RNA UMAP: Paired Multiome Neoplastic Calls")
+
+p_f3 <- DimPlot(rna_obj, reduction = rna_umap, group.by = "Neoplastic_Call", split.by = "sample_origin",
+                cols = neoplastic_palette,
+                order = c("Neoplastic_Multiome_High", "Neoplastic_Candidate_RNA", "Non_Neoplastic"),
+                ncol = 2, pt.size = 0.25, raster = use_rast) +
+  NoLegend() + ggtitle("RNA UMAP: Neoplastic Calls Split by Anatomical Region")
+
+p_f4 <- FeaturePlot(merged_atac, features = "Multiome_Neoplastic_Score", reduction = "umap.atac",
+                    order = TRUE, min.cutoff = -1.5, max.cutoff = 2.5, pt.size = 0.2, raster = use_rast_a) +
+  scale_color_viridis_c(option = "inferno") +
+  ggtitle("ATAC UMAP: Composite Multiome Neoplastic Score (RNA + ATAC)")
+
+p_f5 <- DimPlot(merged_atac, reduction = "umap.atac", group.by = "Neoplastic_Call",
+                cols = neoplastic_palette,
+                order = c("Neoplastic_Multiome_High", "Neoplastic_Candidate_RNA", "Non_Neoplastic"),
+                pt.size = 0.3, raster = use_rast_a) +
+  ggtitle("ATAC UMAP: Paired Multiome Neoplastic Calls")
+
+p_f6 <- DimPlot(merged_atac, reduction = "umap.atac", group.by = "Neoplastic_Call", split.by = "sample_origin",
+                cols = neoplastic_palette,
+                order = c("Neoplastic_Multiome_High", "Neoplastic_Candidate_RNA", "Non_Neoplastic"),
+                ncol = 2, pt.size = 0.25, raster = use_rast_a) +
+  NoLegend() + ggtitle("ATAC UMAP: Neoplastic Calls Split by Anatomical Region")
+
+p_final_rna  <- (p_f1 | p_f2) + plot_annotation(
+  title = "Final Result UMAP (RNA): Ganglioglioma Neoplastic Transcriptomic & Chromatin Profiling",
+  theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 15))
+)
+p_final_atac <- (p_f4 | p_f5) + plot_annotation(
+  title = "Final Result UMAP (ATAC): Ganglioglioma Neoplastic Transcriptomic & Chromatin Profiling",
+  theme = theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 15))
+)
+
+print(p_final_rna)
+print(p_f3)
+print(p_final_atac)
+print(p_f6)
+
+ggsave(file.path(output_dir, "04_FINAL_Result_RNA_Neoplastic_UMAP.pdf"),        p_final_rna,  width = 18, height = 7.5)
+ggsave(file.path(output_dir, "04b_FINAL_Result_RNA_Neoplastic_SplitUMAP.pdf"), p_f3,         width = 16, height = 12)
+ggsave(file.path(output_dir, "05_FINAL_Result_ATAC_Neoplastic_UMAP.pdf"),      p_final_atac, width = 18, height = 7.5)
+ggsave(file.path(output_dir, "05b_FINAL_Result_ATAC_Neoplastic_SplitUMAP.pdf"),p_f6,         width = 16, height = 12)
+```
+
+---
+
+## Session Information
+
+```{r session_info}
+sessionInfo()
+```

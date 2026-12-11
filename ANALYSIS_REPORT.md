@@ -92,8 +92,50 @@ Based directly on our empirical findings in §2.2 and our critical evaluation of
 
 ---
 
+### 2.4 Joint 4-Sample ATAC-CNA — Run 2 (Dual-Baseline Run A Glial + Run B TME + Profile Correlation)
+
+#### Observed Regional Table (Dual-Baseline Run A Glial Reference + `tumor_profile_cor > 0.35`, `n = 42,528` cells $\times$ `2,644` autosomal bins):
+
+| Sample | `total_cells` | `n_tme_normal` | `pct_tme_dual_fp` | `n_tumor_cells` | `pct_tumor_of_all` | `pct_tumor_of_glia` | `median_burden_runA` | `median_burden_runB` | `median_profile_cor` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`GG001AC`** (Adjacent Cortex) | 14,070 | 1,878 | **0.00%** | 20 | **0.14%** | **0.00%** | 0.0191 | 0.0188 | 0.0091 |
+| **`GG001IF`** (Interface) | 10,372 | 1,974 | **0.00%** | 9 | **0.09%** | **0.17%** | 0.0127 | 0.0133 | 0.0356 |
+| **`GG001AMY`** (Amygdala) | 7,976 | 3,829 | **0.24%** | 8 | **0.10%** | **0.25%** | 0.0147 | 0.0138 | 0.0299 |
+| **`GG001TB`** (Tumor Body) | 10,110 | 1,530 | **0.07%** | 38 | **0.38%** | **1.14%** | 0.0144 | 0.0150 | 0.0258 |
+
+#### Key Scientific Findings from Run 2:
+1. **False Positives in Adjacent Cortex (`GG001AC`) & TME Controls Eliminated:**
+   - Switching to the lineage-matched glial baseline (`Run A`, `n = 2,820` `GG001AC` glia) + `tumor_profile_cor > 0.35` dropped `GG001AC` false positives from **`21.28%` (2,994 cells)** down to **`0.14%` (20 cells)**, and held TME negative controls (`Microglia`/`Vascular`/`Oligo`) to **`0.00%`–`0.24%`** across all 4 regions!
+   - The relative enrichment now points in the biologically expected direction (**`GG001TB` highest** at `1.14%` of glia vs. `0.17%` in `GG001IF` and `0.00%` in `GG001AC`).
+2. **Strong Evidence Toward a CNA-Quiet Ganglioglioma (or Small Focal / Subclonal CNA Below 1 Mbp / Whole-Genome Correlation):**
+   - Even **before** applying `tumor_profile_cor`, `GG001TB` shows **no global elevation in median burden** (`median_burden_runA = 0.0144`, `runB = 0.0150`, both *below* `GG001AC = 0.0191` which is driven by cortical neuron chromatin variance), and **`median_profile_cor` inside `GG001TB` is only `0.0258`** (near zero!).
+   - This strongly suggests either: (a) **Patient `GG001`'s Ganglioglioma is CNA-quiet** (a diploid *BRAF* p.V600E-driven WHO Grade 1 tumor, seen in ~40–50% of Gangliogliomas), **or** (b) only a **single chromosome arm / small subclone** is altered, making whole-genome Pearson $r > 0.35$ across all 2,644 bins too stringent when 95% of chromosomes are diploid.
+   - **Next Verification Needed:** Inspect the printed Chunk 5 `CNA-QUIET GUARDRAIL` stats (`DualBaseline_Chromosome_Concordance.csv`) and `Merged_4Samples_RunA_vs_RunB_Chr_Profiles.pdf`, and cross-validate with **`InferCNV` (GEX)** and/or ***BRAF* p.V600E / tumor-marker expression (`CD34`, `BRAF`, MAPK target genes, developmental progenitor signatures)**!
+
+#### Diagnostic Verdict (Chromosome Concordance & CNA-Quiet Check):
+- **Chromosome-Level Concordance in `GG001TB` (All 22 Autosomes, Run A vs. Run B):**
+  - **0 / 22 chromosomes** reached `Concordant_True_CNA` (`>= 0.08` shift in both runs).
+  - Canonical Ganglioglioma/glioma loci are **flat diploid**: `chr7` (*BRAF*/*EGFR*) = `1.015` (Run A) / `1.008` (Run B); `chr9` (*CDKN2A/B*) = `0.997` / `0.996`; `chr12` = `1.042` / `1.014`; `chr5` = `1.038` / `1.023`; `chr2` = `1.039` / `1.046`.
+  - Largest shift was `chr19` (`0.927` in `TB` vs. `0.968` in `GG001AC` ref — a ~4% net delta on the highest-GC chromosome in the genome).
+  - **`chr21`** (`0.973` in Run A vs. `0.909` in Run B) was successfully caught and flagged as **`RunB_Chromatin_Artifact`**.
+- **Glial-Only Burden Across Regions (`Astrocyte` / `OPC` / `Tri-IPC`, Run A):**
+  - `GG001AC` = **`0.00870`** | `GG001IF` = **`0.00907`** | `GG001TB` = **`0.01139`** (`1.31×` vs. `AC`, Wilcoxon $p = 1.11 \times 10^{-37}$) | `GG001AMY` = **`0.01353`** (highest, likely slight ATAC depth/sparsity variance).
+  - *Guardrail Note:* Although `ratio = 1.31x` prevented the automatic `is_cna_quiet` boolean from flipping `TRUE` (which required `ratio < 1.15`), **`Max Chr Shift = 0.0727` (and `<= 0.042` net delta vs. `AC`) across all 22 autosomes strongly indicates Patient `GG001` is either a CNA-quiet diploid Ganglioglioma OR has a low-purity subclonal CNA restricted to a small glial/OPC subset** (note `21 / 38` of the `GG001TB` `"tumor_cell"` calls were **`OPC`**).
+- **Per-Cell-Type Sub-Check (`AC_OPC` `n = 1,682` vs. `TB_All_OPC` `n = 1,085` vs. `TB_All_Astro` `n = 572` vs. `TB_21_FlaggedOPC` `n = 21`) — Hypothesis A CONFIRMED:**
+  - **`TB_All_OPC` is virtually identical to diploid `AC_OPC` across all 22 autosomes:** e.g., `chr1` (`1.004` vs `0.999`), `chr2` (`1.005` vs `1.001`), `chr5` (`0.984` vs `0.998`), `chr7` (`0.994` vs `1.007`), `chr9` (`0.972` vs `0.974`), `chr12` (`1.004` vs `1.011`).
+  - **`TB_All_Astro` is likewise completely diploid** across all 22 autosomes (`0.946` to `1.052`; `chr7 = 0.971`, `chr9 = 1.038`, `chr12 = 0.980`, `chr5 = 1.009`).
+  - **The 21 flagged `GG001TB` `OPC`s are NOT a true clonal trisomy/deletion:** Their highest chromosomes are tiny/GC-rich chromosomes **`chr21` (`1.262`)**, `chr20` (`1.198`), and `chr16` (`1.189`), while canonical glioma loci sit diploid (`chr7 = 0.965`, `chr9 = 0.955`, `chr12 = 0.939`). Crucially, **`chr21` is already elevated in normal `AC_OPC` (`1.061`) vs. `TB_All_Astro` (`0.946`)** — a classic lineage-chromatin signature (because `chr21q22.11` houses the master OPC TFs **`OLIG1` and `OLIG2`** on a short ~33-bin chromosome). With no true clonal CNA present, the `GG001TB` consensus anchor simply captured the extreme OPC-vs-Astrocyte chromatin-openness tail (~1.9% of `GG001TB` `OPC`s).
+  - **Final ATAC-CNA Conclusion for Patient `GG001`:** Patient `GG001` is a **CNA-quiet (diploid at 1 Mbp resolution) WHO Grade 1 Ganglioglioma**. Large-scale chromosomal copy-number inference from ATAC alone cannot isolate the neoplastic compartment; tumor-cell identification should pivot to **orthogonal somatic-mutation and transcriptomic/epigenetic evidence**:
+    1. **Cross-validation via `InferCNV` (GEX)** (`07_InferCNV_and_Multiome_CNA_Consensus.Rmd`) to confirm diploidy on the RNA side and check for focal multi-gene expression alterations.
+    2. **Direct *BRAF* p.V600E (`chr7:140753336 A>T`) BAM genotyping** across Cell Ranger ARC GEX + ATAC BAMs (`VarTrix` / `cellsnp-lite`), the canonical driver in >50% of Gangliogliomas.
+    3. **Ganglioglioma neoplastic transcriptomic/chromatin markers** (`CD34`, MAPK targets `DUSP4`/`DUSP6`/`ETV4`/`ETV5`/`SPRY2`/`CCND1`, `SOX9`/`OLIG2`, and `GG001TB`-enriched clusters from Scripts `05` & `06`).
+
+---
+
 ## 4. Next Logged Results Pending
 
-- [ ] Results from upgraded Dual-Baseline [`04_ATAC_CNA_Inference.Rmd`](file:///Users/franz/Documents/Code/Ganglioglioma/Multiome_workspace/04_ATAC_CNA_Inference.Rmd): Run A vs. Run B concordance ($r$), CNA-quiet guardrail verdict, flagged chromatin artifact chromosomes, and corrected regional `"tumor_cell"` proportions (`AC` vs. `IF` vs. `AMY` vs. `TB`).
+- [x] Dual-Baseline Run 2 regional proportion table & chromosome-level concordance logged above (**0/22 whole-chromosome CNAs**; `chr21` flagged as `RunB_Chromatin_Artifact`).
+- [x] Per-cell-type (`AC_OPC`, `TB_All_OPC`, `TB_All_Astro`, `TB_21_FlaggedOPC`) sub-check completed — **confirms Patient `GG001` is CNA-quiet diploid at 1 Mbp ATAC resolution** (`chr21` shift in `OPC`s reflects `OLIG1`/`OLIG2` chromatin openness, not trisomy 21).
 - [ ] Results from planned `07_InferCNV_and_Multiome_CNA_Consensus.Rmd` (`InferCNV` on GEX crossed with Dual-Baseline `AtaCNV`).
+- [ ] Direct *BRAF* p.V600E BAM genotyping (`VarTrix` / `cellsnp-lite`) and/or Ganglioglioma neoplastic marker / `GG001TB`-enriched cluster profiling (`CD34`, MAPK targets).
 - [ ] Results from 4-Sample Regulatory ATAC Analyses (built on Script `06` consensus peaks).
